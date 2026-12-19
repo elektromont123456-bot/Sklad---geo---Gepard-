@@ -800,6 +800,192 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun decodeScaled(path: String, maxDim: Int): Bitmap? =
         decodeOrientedScaled(path, maxDim)
 
+
+    private fun exportBackup(uri: Uri) {
+        Toast.makeText(this, "Создаю архив данных и фотографий…", Toast.LENGTH_LONG).show()
+        Thread {
+            try {
+                val media = linkedMapOf<String, String>()
+                fun addMedia(path: String) {
+                    if (path.isNotBlank() && File(path).isFile && !media.containsKey(path)) {
+                        media[path] = "media/${media.size}_${File(path).name}"
+                    }
+                }
+                for (y in 1..4) for (side in 0..3) {
+                    addMedia(sidePhotos[y][side])
+                    comparisonPhotos[y][side].forEach { addMedia(it.path); addMedia(it.baselinePath) }
+                }
+                pins.forEach { addMedia(it.talonPath) }
+
+                val state = JSONObject()
+                val photoJson = JSONObject()
+                for (y in 1..4) {
+                    val arr = JSONArray()
+                    for (side in 0..3) arr.put(media[sidePhotos[y][side]] ?: "")
+                    photoJson.put(y.toString(), arr)
+                }
+                state.put("side_photos", photoJson)
+
+                val pinJson = JSONArray()
+                pins.forEach { p ->
+                    pinJson.put(JSONObject()
+                        .put("id", p.id).put("yard", p.yard).put("side", p.side)
+                        .put("nx", p.nx.toDouble()).put("ny", p.ny.toDouble())
+                        .put("client", p.client).put("itemType", p.itemType)
+                        .put("talonPath", media[p.talonPath] ?: "").put("talonText", p.talonText))
+                }
+                state.put("pins", pinJson)
+
+                val compareJson = JSONObject()
+                for (y in 1..4) for (side in 0..3) {
+                    val arr = JSONArray()
+                    comparisonPhotos[y][side].forEach { item ->
+                        val positions = JSONObject()
+                        item.pinPositions.forEach { (id, point) ->
+                            positions.put(id, JSONArray().put(point.first.toDouble()).put(point.second.toDouble()))
+                        }
+                        val scores = JSONObject()
+                        item.matchScores.forEach { (id, score) -> scores.put(id, score.toDouble()) }
+                        arr.put(JSONObject().put("path", media[item.path] ?: "")
+                            .put("timestamp", item.timestamp).put("positions", positions)
+                            .put("scores", scores).put("baselinePath", media[item.baselinePath] ?: ""))
+                    }
+                    compareJson.put("${y}_${side}", arr)
+                }
+                state.put("comparison_photos", compareJson)
+
+                contentResolver.openOutputStream(uri)?.use { stream ->
+                    ZipOutputStream(stream).use { zip ->
+                        zip.putNextEntry(ZipEntry("state.json"))
+                        zip.write(state.toString().toByteArray(Charsets.UTF_8))
+                        zip.closeEntry()
+                        media.forEach { (source, entry) ->
+                            zip.putNextEntry(ZipEntry(entry))
+                            File(source).inputStream().use { it.copyTo(zip) }
+                            zip.closeEntry()
+                        }
+                    }
+                } ?: throw IllegalStateException("Не удалось записать архив")
+                runOnUiThread {
+                    Toast.makeText(this, "Архив готов. Передайте ZIP на второе устройство и выберите «Импорт площадок».", Toast.LENGTH_LONG).show()
+                }
+            } catch (e: Exception) {
+                runOnUiThread { Toast.makeText(this, "Экспорт не выполнен: ${e.message}", Toast.LENGTH_LONG).show() }
+            }
+        }.start()
+    }
+
+    private fun importBackup(uri: Uri) {
+        Toast.makeText(this, "Загружаю архив…", Toast.LENGTH_LONG).show()
+        Thread {
+            val temp = File(cacheDir, "gepard_import_${System.currentTimeMillis()}").apply { mkdirs() }
+            try {
+                var stateText: String? = null
+                contentResolver.openInputStream(uri)?.use { input ->
+                    ZipInputStream(input).use { zip ->
+                        while (true) {
+                            val entry = zip.nextEntry ?: break
+                            val name = entry.name.replace("\\", "/")
+                            if (name == "state.json") {
+                                val bytes = ByteArrayOutputStream()
+                                zip.copyTo(bytes)
+                                stateText = bytes.toString("UTF-8")
+                            } else if (name.startsWith("media/") && !name.contains("..") && !entry.isDirectory) {
+                                val target = File(temp, name.substringAfter("media/"))
+                                target.parentFile?.mkdirs()
+                                target.outputStream().use { zip.copyTo(it) }
+                            }
+                            zip.closeEntry()
+                        }
+                    }
+                } ?: throw IllegalStateException("Не удалось открыть архив")
+                val state = JSONObject(stateText ?: throw IllegalStateException("В архиве отсутствует state.json"))
+                val destination = File(filesDir, "gepard_photos/import_${System.currentTimeMillis()}").apply { mkdirs() }
+                fun restore(path: String): String {
+                    if (path.isBlank()) return ""
+                    val source = File(temp, path.substringAfter("media/"))
+                    if (!source.isFile) return ""
+                    val target = File(destination, source.name)
+                    source.copyTo(target, overwrite = true)
+                    return target.absolutePath
+                }
+
+                val newPhotos = Array(5) { MutableList(4) { "" } }
+                val photosJson = state.optJSONObject("side_photos") ?: JSONObject()
+                for (y in 1..4) {
+                    val arr = photosJson.optJSONArray(y.toString()) ?: continue
+                    for (side in 0..3) newPhotos[y][side] = restore(arr.optString(side, ""))
+                }
+
+                val newPins = mutableListOf<PhotoPin>()
+                val pinsJson = state.optJSONArray("pins") ?: JSONArray()
+                for (i in 0 until pinsJson.length()) {
+                    val p = pinsJson.getJSONObject(i)
+                    newPins.add(PhotoPin(
+                        p.optString("id", UUID.randomUUID().toString()),
+                        p.optInt("yard", 1).coerceIn(1, 4),
+                        p.optInt("side", 0).coerceIn(0, 3),
+                        p.optDouble("nx", 0.5).toFloat().coerceIn(0f, 1f),
+                        p.optDouble("ny", 0.5).toFloat().coerceIn(0f, 1f),
+                        p.optString("client", ""), p.optString("itemType", ""),
+                        restore(p.optString("talonPath", "")), p.optString("talonText", "")
+                    ))
+                }
+
+                val newComparisons = Array(5) { Array(4) { mutableListOf<PhotoComparison>() } }
+                val compareRoot = state.optJSONObject("comparison_photos") ?: JSONObject()
+                for (y in 1..4) for (side in 0..3) {
+                    val arr = compareRoot.optJSONArray("${y}_${side}") ?: continue
+                    for (i in 0 until arr.length()) {
+                        val item = arr.getJSONObject(i)
+                        val photoPath = restore(item.optString("path", ""))
+                        if (photoPath.isBlank()) continue
+                        val positions = linkedMapOf<String, Pair<Float, Float>>()
+                        val posJson = item.optJSONObject("positions") ?: JSONObject()
+                        val keys = posJson.keys()
+                        while (keys.hasNext()) {
+                            val id = keys.next()
+                            val pair = posJson.optJSONArray(id) ?: continue
+                            if (pair.length() >= 2) positions[id] = pair.optDouble(0).toFloat() to pair.optDouble(1).toFloat()
+                        }
+                        val scores = linkedMapOf<String, Float>()
+                        val scoreJson = item.optJSONObject("scores") ?: JSONObject()
+                        val scoreKeys = scoreJson.keys()
+                        while (scoreKeys.hasNext()) {
+                            val id = scoreKeys.next()
+                            scores[id] = scoreJson.optDouble(id).toFloat()
+                        }
+                        newComparisons[y][side].add(PhotoComparison(
+                            photoPath, item.optLong("timestamp", 0L), positions, scores,
+                            restore(item.optString("baselinePath", ""))
+                        ))
+                    }
+                }
+
+                runOnUiThread {
+                    for (y in 1..4) for (side in 0..3) {
+                        sidePhotos[y][side] = newPhotos[y][side]
+                        comparisonPhotos[y][side].clear()
+                        comparisonPhotos[y][side].addAll(newComparisons[y][side])
+                    }
+                    pins.clear()
+                    pins.addAll(newPins)
+                    selectedPinId = null
+                    placePinMode = false
+                    activeYard = 1
+                    activeSide = 0
+                    saveState()
+                    refreshUI()
+                    Toast.makeText(this, "Импорт завершён: фотографии, метки и талоны перенесены.", Toast.LENGTH_LONG).show()
+                    temp.deleteRecursively()
+                }
+            } catch (e: Exception) {
+                temp.deleteRecursively()
+                runOnUiThread { Toast.makeText(this, "Импорт не выполнен: ${e.message}", Toast.LENGTH_LONG).show() }
+            }
+        }.start()
+    }
+
     private fun saveState() {
         val photosJson = JSONObject()
         for (y in 1..4) {
