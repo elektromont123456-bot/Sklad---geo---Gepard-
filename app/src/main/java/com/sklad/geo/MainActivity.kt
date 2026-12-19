@@ -1259,8 +1259,39 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
 class PhotoCompareView(context: Context, private val oldBitmap: Bitmap, private val newBitmap: Bitmap) : View(context) {
     var newPhotoAlpha: Float = 0.5f
+    var showDifference: Boolean = false
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val rect = RectF()
+    private var differenceBitmap: Bitmap? = null
+
+    private fun getDifferenceBitmap(): Bitmap {
+        differenceBitmap?.let { return it }
+        val w = 800
+        val h = (w * oldBitmap.height.toFloat() / oldBitmap.width).toInt().coerceIn(300, 1200)
+        val first = Bitmap.createScaledBitmap(oldBitmap, w, h, true)
+        val second = Bitmap.createScaledBitmap(newBitmap, w, h, true)
+        val a = IntArray(w * h)
+        val b = IntArray(w * h)
+        first.getPixels(a, 0, w, 0, 0, w, h)
+        second.getPixels(b, 0, w, 0, 0, w, h)
+        val diff = IntArray(w * h)
+        for (i in diff.indices) {
+            val delta = (
+                kotlin.math.abs(Color.red(a[i]) - Color.red(b[i])) +
+                kotlin.math.abs(Color.green(a[i]) - Color.green(b[i])) +
+                kotlin.math.abs(Color.blue(a[i]) - Color.blue(b[i]))
+            ) / 3
+            val intensity = ((delta - 8).coerceAtLeast(0) * 3).coerceAtMost(255)
+            diff[i] = Color.rgb(intensity, intensity / 10, 0)
+        }
+        if (first !== oldBitmap) first.recycle()
+        if (second !== newBitmap) second.recycle()
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also {
+            it.setPixels(diff, 0, w, 0, 0, w, h)
+            differenceBitmap = it
+        }
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         canvas.drawColor(Color.BLACK)
@@ -1268,11 +1299,16 @@ class PhotoCompareView(context: Context, private val oldBitmap: Bitmap, private 
         val w = oldBitmap.width * scale
         val h = oldBitmap.height * scale
         rect.set((width - w) / 2f, (height - h) / 2f, (width + w) / 2f, (height + h) / 2f)
-        paint.alpha = 255
-        canvas.drawBitmap(oldBitmap, null, rect, paint)
-        paint.alpha = (newPhotoAlpha * 255).toInt()
-        canvas.drawBitmap(newBitmap, null, rect, paint)
-        paint.alpha = 255
+        if (showDifference) {
+            paint.alpha = 255
+            canvas.drawBitmap(getDifferenceBitmap(), null, rect, paint)
+        } else {
+            paint.alpha = 255
+            canvas.drawBitmap(oldBitmap, null, rect, paint)
+            paint.alpha = (newPhotoAlpha * 255).toInt()
+            canvas.drawBitmap(newBitmap, null, rect, paint)
+            paint.alpha = 255
+        }
     }
 }
 
