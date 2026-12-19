@@ -776,24 +776,67 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun showComparisonDialog(baselinePath: String, comparison: PhotoComparison) {
-        val newBitmap = decodeScaled(comparison.path, 1400)
-        if (newBitmap == null) {
-            Toast.makeText(this, "Не удалось открыть новое фото", Toast.LENGTH_SHORT).show()
+        val oldBitmap = decodeScaled(baselinePath, 1100)
+        val newBitmap = decodeScaled(comparison.path, 1100)
+        if (oldBitmap == null || newBitmap == null) {
+            oldBitmap?.recycle()
+            newBitmap?.recycle()
+            Toast.makeText(this, "Не удалось открыть обе фотографии", Toast.LENGTH_SHORT).show()
             return
         }
-        val currentPins = pins.filter { it.yard == activeYard && it.side == activeSide }
+        val currentPins = pins.filter { it.yard == captureYard && it.side == captureSide }
+            .ifEmpty { pins.filter { it.yard == activeYard && it.side == activeSide } }
         val moved = currentPins.count { pin ->
             val point = comparison.pinPositions[pin.id]
-            point != null && hypot(point.first - pin.nx, point.second - pin.ny) > 0.025f
+            point != null && hypot(point.first - pin.nx, point.second - pin.ny) > 0.015f
         }
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(14, 8, 14, 8) }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(14, 8, 14, 8)
+        }
         box.addView(TextView(this).apply {
-            text = "Найдено товаров: ${comparison.pinPositions.size} из ${currentPins.size}. Переместилось: $moved. Метки показаны на новом фото."
-            textSize = 14f
+            text = "Найдено товаров: ${comparison.pinPositions.size} из ${currentPins.size}. Переместилось: $moved."
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
             setPadding(0, 0, 0, 8)
         })
+        box.addView(TextView(this).apply {
+            text = "Наложение исходного и нового снимка. Ползунок меняет прозрачность; тепловая карта подсвечивает различия."
+            textSize = 12f
+        })
+        val compareView = PhotoCompareView(this, oldBitmap, newBitmap).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 300)
+        }
+        box.addView(compareView)
+        box.addView(SeekBar(this).apply {
+            max = 100
+            progress = 50
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    compareView.newPhotoAlpha = progress / 100f
+                    compareView.invalidate()
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+            })
+        })
+        box.addView(Button(this).apply {
+            text = "Показать тепловую карту отличий"
+            setOnClickListener {
+                compareView.showDifference = !compareView.showDifference
+                text = if (compareView.showDifference) "Вернуться к наложению фото" else "Показать тепловую карту отличий"
+                invalidate()
+                compareView.invalidate()
+            }
+        })
+        box.addView(TextView(this).apply {
+            text = "Метки на новом фото:"
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, 8, 0, 4)
+        })
         box.addView(PhotoComparisonPinView(this, newBitmap, currentPins, comparison.pinPositions).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 390)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 360)
         })
         currentPins.forEach { pin ->
             val point = comparison.pinPositions[pin.id]
@@ -801,26 +844,28 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 text = if (point == null) {
                     "• ${pin.client} — ${pin.itemType}: не удалось уверенно найти"
                 } else {
-                    val isMoved = hypot(point.first - pin.nx, point.second - pin.ny) > 0.025f
-                    "• ${pin.client} — ${pin.itemType}: " + if (isMoved) "перемещён" else "на прежнем месте"
+                    val shift = hypot(point.first - pin.nx, point.second - pin.ny)
+                    val score = ((comparison.matchScores[pin.id] ?: 0f) * 100).toInt()
+                    val state = if (shift > 0.015f) "ПЕРЕМЕЩЁН" else "на прежнем месте"
+                    "• ${pin.client} — ${pin.itemType}: $state; сдвиг ${"%.1f".format(Locale.US, shift * 100)}% кадра; совпадение $score%"
                 }
-                textSize = 12f
-                setPadding(2, 2, 2, 2)
+                textSize = 13f
+                setPadding(2, 4, 2, 4)
             })
         }
         box.addView(TextView(this).apply {
-            text = "Снимайте примерно с того же места и под тем же углом. При плохом совпадении метка не переносится."
+            text = "Важно: для точного поиска снимайте с того же места и расстояния. При другом ракурсе или сильном перекрытии товара автоматическая метка может не найтись."
             textSize = 11f
             setPadding(0, 8, 0, 0)
         })
-        AlertDialog.Builder(this).setTitle("Результат сравнения")
+        AlertDialog.Builder(this).setTitle("Подробное сравнение")
             .setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton("Готово", null)
             .setNeutralButton("История") { _, _ ->
-                showComparisonHistory(baselinePath, comparisonPhotos[activeYard][activeSide])
+                showComparisonHistory(baselinePath, comparisonPhotos[captureYard][captureSide])
             }
             .setNegativeButton("Снять ещё") { _, _ ->
-                launchCamera(CaptureTarget.COMPARISON, "compare_${activeYard}_${activeSide + 1}")
+                launchCamera(CaptureTarget.COMPARISON, "compare_${captureYard}_${captureSide + 1}")
             }.show()
     }
 
