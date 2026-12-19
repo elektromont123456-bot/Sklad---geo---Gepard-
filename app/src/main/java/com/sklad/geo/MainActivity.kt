@@ -553,8 +553,10 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             text = "Клиент: ${pin.client}\nТовар: ${pin.itemType}\nМесто: Пл.${pin.yard}, Сторона ${pin.side + 1}"
             textSize = 15f
         })
+        var talonTextRef: TextView? = null
         if (pin.talonText.isNotBlank()) {
             val talonTextView = TextView(this).apply {
+                talonTextRef = this
                 text = pin.talonText
                 textSize = 24f
                 setTextColor(Color.BLACK)
@@ -592,6 +594,19 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 }
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 setImageBitmap(decodeScaled(pin.talonPath, 900))
+            })
+        }
+
+        if (pin.talonPath.isNotEmpty() && File(pin.talonPath).exists()) {
+            layout.addView(Button(this).apply {
+                text = "🔎 Распознать текст талона заново"
+                setOnClickListener {
+                    showCropAndRecognizeDialog(pin.talonPath) { recognized ->
+                        pin.talonText = recognized
+                        talonTextRef?.text = recognized
+                        saveState()
+                    }
+                }
             })
         }
 
