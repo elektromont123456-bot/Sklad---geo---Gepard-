@@ -1,5 +1,6 @@
 package com.sklad.geo
 
+import android.app.Dialog
 import android.Manifest
 import android.content.Context
 import android.content.Intent
@@ -27,6 +28,10 @@ import java.io.File
 import java.util.*
 import java.net.URL
 import java.io.FileOutputStream
+import java.io.ByteArrayOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 import java.util.concurrent.Executors
 import com.googlecode.tesseract.android.TessBaseAPI
 import kotlin.math.hypot
@@ -123,6 +128,12 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private val legacyCameraLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         handleCaptureResult(result.resultCode == RESULT_OK)
+    }
+    private val exportBackupLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        if (uri != null) exportBackup(uri)
+    }
+    private val importBackupLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) importBackup(uri)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -275,6 +286,21 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         actionRow.addView(compareBtn)
         actionRow.addView(speakBtn)
         root.addView(actionRow)
+
+        val transferRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        transferRow.addView(Button(this).apply {
+            text = "⬆ Экспорт площадок"
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = 4 }
+            setOnClickListener { exportBackupLauncher.launch("gepard_backup_${System.currentTimeMillis()}.zip") }
+        })
+        transferRow.addView(Button(this).apply {
+            text = "⬇ Импорт площадок"
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { importBackupLauncher.launch(arrayOf("application/zip", "application/octet-stream")) }
+        })
+        root.addView(transferRow)
 
         photoPinView = PhotoPinView(
             context = this,
@@ -545,91 +571,117 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun showPinActionsDialog(pin: PhotoPin) {
-        val layout = LinearLayout(this).apply {
+        val dialog = Dialog(this)
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(40, 20, 40, 10)
+            setPadding(18, 12, 18, 12)
+            setBackgroundColor(Color.WHITE)
         }
-        layout.addView(TextView(this).apply {
-            text = "Клиент: ${pin.client}\nТовар: ${pin.itemType}\nМесто: Пл.${pin.yard}, Сторона ${pin.side + 1}"
-            textSize = 15f
+        root.addView(TextView(this).apply {
+            text = "МЕТКА • Пл.${pin.yard}, сторона ${pin.side + 1}\n${pin.client} — ${pin.itemType}"
+            textSize = 20f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.BLACK)
+            setPadding(4, 4, 4, 10)
         })
-        var talonTextRef: TextView? = null
-        if (pin.talonText.isNotBlank()) {
-            val talonTextView = TextView(this).apply {
-                talonTextRef = this
-                text = pin.talonText
-                textSize = 24f
-                setTextColor(Color.BLACK)
-                setTypeface(null, Typeface.BOLD)
-                setLineSpacing(7f, 1.08f)
-                setTextIsSelectable(true)
-                setPadding(18, 18, 18, 18)
-                setBackgroundColor(Color.rgb(255, 251, 235))
-            }
-            val talonScroll = ScrollView(this).apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    260
-                ).apply { topMargin = 10; bottomMargin = 10 }
-                addView(talonTextView)
-            }
-            layout.addView(TextView(this).apply {
-                text = "ТЕКСТ ТАЛОНА"
-                textSize = 12f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.DKGRAY)
-            })
-            layout.addView(talonScroll)
-        } else {
-            val emptyText = TextView(this).apply {
-                text = "Текст талона ещё не распознан. Нажмите «Фото талона», чтобы добавить снимок."
-                textSize = 16f
-                setPadding(0, 12, 0, 12)
-            }
-            talonTextRef = emptyText
-            layout.addView(emptyText)
+        val talonText = TextView(this).apply {
+            text = pin.talonText.ifBlank { "Текст талона пока не распознан. Можно увеличить фотографию и прочитать вручную." }
+            textSize = 25f
+            setTextColor(Color.BLACK)
+            setTypeface(null, Typeface.BOLD)
+            setLineSpacing(9f, 1.12f)
+            setTextIsSelectable(true)
+            setPadding(16, 16, 16, 16)
+            setBackgroundColor(Color.rgb(255, 251, 235))
         }
+        root.addView(ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.15f).apply { topMargin = 6; bottomMargin = 6 }
+            isFillViewport = true
+            addView(talonText)
+        })
         if (pin.talonPath.isNotEmpty() && File(pin.talonPath).exists()) {
-            layout.addView(ImageView(this).apply {
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 300).apply {
-                    topMargin = 12
-                }
+            root.addView(TextView(this).apply {
+                text = "ФОТО ТАЛОНА — нажмите для увеличения"
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+            })
+            root.addView(ImageView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
                 scaleType = ImageView.ScaleType.FIT_CENTER
-                setImageBitmap(decodeScaled(pin.talonPath, 900))
+                setImageBitmap(decodeScaled(pin.talonPath, 1600))
+                setOnClickListener { showTalonImageFullScreen(pin.talonPath) }
             })
         }
-
-        if (pin.talonPath.isNotEmpty() && File(pin.talonPath).exists()) {
-            layout.addView(Button(this).apply {
-                text = "🔎 Распознать текст талона заново"
-                setOnClickListener {
-                    showCropAndRecognizeDialog(pin.talonPath) { recognized ->
-                        pin.talonText = recognized
-                        talonTextRef?.text = recognized
-                        saveState()
-                    }
-                }
-            })
-        }
-
-        AlertDialog.Builder(this)
-            .setTitle("Склад Гепард — Метка")
-            .setView(ScrollView(this).apply { addView(layout) })
-            .setPositiveButton("Озвучить") { _, _ ->
-                speakText("Склад Гепард. Клиент ${pin.client}. Товар: ${pin.itemType}. Площадка ${pin.yard}, сторона ${pin.side + 1}.")
-            }
-            .setNeutralButton("Фото талона") { _, _ ->
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row.addView(Button(this).apply {
+            text = "Фото талона"
+            textSize = 11f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                dialog.dismiss()
                 pendingTalonPinId = pin.id
                 launchCamera(CaptureTarget.TALON_EXISTING, "talon_${pin.id.take(6)}")
             }
-            .setNegativeButton("Удалить") { _, _ ->
+        })
+        row.addView(Button(this).apply {
+            text = "OCR повторно"
+            textSize = 11f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            isEnabled = pin.talonPath.isNotEmpty() && File(pin.talonPath).exists()
+            setOnClickListener {
+                showCropAndRecognizeDialog(pin.talonPath) { recognized ->
+                    pin.talonText = recognized
+                    talonText.text = recognized
+                    saveState()
+                }
+            }
+        })
+        root.addView(row)
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        actions.addView(Button(this).apply {
+            text = "Копировать текст"
+            textSize = 11f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Талон", pin.talonText))
+                Toast.makeText(this@MainActivity, "Текст скопирован", Toast.LENGTH_SHORT).show()
+            }
+        })
+        actions.addView(Button(this).apply {
+            text = "Удалить метку"
+            textSize = 11f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                dialog.dismiss()
                 if (pin.talonPath.isNotEmpty()) File(pin.talonPath).delete()
                 pins.removeAll { it.id == pin.id }
                 if (selectedPinId == pin.id) selectedPinId = null
                 saveState()
                 refreshUI()
             }
-            .show()
+        })
+        root.addView(actions)
+        root.addView(Button(this).apply { text = "Закрыть"; setOnClickListener { dialog.dismiss() } })
+        dialog.setContentView(root)
+        dialog.show()
+        dialog.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        dialog.window?.setBackgroundDrawableResource(android.R.color.white)
+    }
+
+    private fun showTalonImageFullScreen(path: String) {
+        val bitmap = decodeScaled(path, 3000) ?: return
+        val dialog = Dialog(this)
+        val image = ImageView(this).apply {
+            setBackgroundColor(Color.BLACK)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setImageBitmap(bitmap)
+            setOnClickListener { dialog.dismiss() }
+        }
+        dialog.setContentView(image)
+        dialog.show()
+        dialog.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        dialog.window?.setBackgroundDrawableResource(android.R.color.black)
     }
 
     private fun speakSelectedOrSummary() {
@@ -1170,19 +1222,21 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 }
                 tessApi.setVariable("user_defined_dpi", "300")
                 tessApi.setVariable("preserve_interword_spaces", "1")
-                tessApi.setPageSegMode(6)
-                tessApi.setImage(binary!!)
-                var result = tessApi.getUTF8Text().orEmpty().trim()
-
-                if (result.length < 3) {
-                    tessApi.setPageSegMode(11)
-                    tessApi.setImage(gray!!)
-                    result = tessApi.getUTF8Text().orEmpty().trim()
-                }
-                if (result.length < 3) {
-                    tessApi.setPageSegMode(6)
-                    tessApi.setImage(bitmap)
-                    result = tessApi.getUTF8Text().orEmpty().trim()
+                var result = ""
+                val imageVariants = listOf(binary!!, gray!!, bitmap)
+                val languages = listOf("rus+ukr+eng", "rus", "ukr", "eng")
+                val pageModes = listOf(6, 11, 4, 3)
+                search@ for (language in languages) {
+                    if (language != "rus+ukr+eng" && !tessApi.init(dataDir.absolutePath, language)) continue
+                    for (candidate in imageVariants) {
+                        for (mode in pageModes) {
+                            tessApi.setPageSegMode(mode)
+                            tessApi.setImage(candidate)
+                            val attempt = tessApi.getUTF8Text().orEmpty().trim()
+                            if (attempt.length > result.length) result = attempt
+                            if (result.length >= 18 && result.count { it.isLetterOrDigit() } >= 10) break@search
+                        }
+                    }
                 }
 
                 runOnUiThread {
@@ -1535,8 +1589,10 @@ class PhotoPinView(
         textSize = 28f
         textAlign = Paint.Align.CENTER
     }
-    private val pinPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#2563EB") }
-    private val selectedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#D97706") }
+    private val pinPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(220, 25, 25); style = Paint.Style.STROKE; strokeWidth = 8f; strokeCap = Paint.Cap.ROUND }
+    private val selectedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(255, 110, 0); style = Paint.Style.STROKE; strokeWidth = 10f; strokeCap = Paint.Cap.ROUND }
+    private val arrowHeadPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(220, 25, 25); style = Paint.Style.FILL }
+    private val selectedArrowHeadPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(255, 110, 0); style = Paint.Style.FILL }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
         style = Paint.Style.STROKE
@@ -1581,10 +1637,19 @@ class PhotoPinView(
         pins.forEachIndexed { idx, pin ->
             val px = imageRect.left + pin.nx * imageRect.width()
             val py = imageRect.top + pin.ny * imageRect.height()
-            val paint = if (pin.id == selectedId) selectedPaint else pinPaint
-
-            canvas.drawCircle(px, py, 20f, paint)
-            canvas.drawCircle(px, py, 20f, strokePaint)
+            val selected = pin.id == selectedId
+            val shaft = if (selected) selectedPaint else pinPaint
+            val head = if (selected) selectedArrowHeadPaint else arrowHeadPaint
+            val tipY = py
+            val topY = (py - 72f).coerceAtLeast(10f)
+            canvas.drawLine(px, topY, px, tipY - 4f, shaft)
+            val arrow = Path().apply {
+                moveTo(px, tipY + 1f)
+                lineTo(px - 15f, tipY - 20f)
+                lineTo(px + 15f, tipY - 20f)
+                close()
+            }
+            canvas.drawPath(arrow, head)
 
             val label = "${idx + 1}. ${pin.client.take(10)}"
             val textW = tagTextPaint.measureText(label)
@@ -1601,7 +1666,7 @@ class PhotoPinView(
         val hit = pins.firstOrNull { pin ->
             val px = imageRect.left + pin.nx * imageRect.width()
             val py = imageRect.top + pin.ny * imageRect.height()
-            hypot(event.x - px, event.y - py) <= 48f
+            hypot(event.x - px, event.y - (py - 34f)) <= 58f
         }
         if (hit != null) {
             onPinClick(hit)
