@@ -3,6 +3,7 @@ package com.sklad.geo
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.*
 import android.hardware.Sensor
@@ -12,18 +13,23 @@ import android.hardware.SensorManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import android.speech.tts.TextToSpeech
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.*
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
+import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.*
 import kotlin.math.*
 
@@ -34,6 +40,7 @@ data class CargoPoint(
     val yard: Int,
     val lat: Double,
     val lon: Double,
+    val photoPath: String = "",
     var lastSpokenMs: Long = 0L
 )
 
@@ -66,6 +73,22 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
     private val speakRadiusMeters = 1.0
     private val speakCooldownMs = 15_000L
 
+    // Переменные для съёмки талона
+    private var pendingPhotoPath: String = ""
+    private var pendingPhotoUri: Uri? = null
+    private var dialogPhotoPreview: ImageView? = null
+
+    private val takePictureLauncher = registerForActivityResult(ActivityResultContracts.TakePicture()) { success ->
+        if (success && pendingPhotoPath.isNotEmpty()) {
+            val bmp = decodeScaledBitmap(pendingPhotoPath, 400)
+            dialogPhotoPreview?.setImageBitmap(bmp)
+            dialogPhotoPreview?.visibility = View.VISIBLE
+            Toast.makeText(this, "Талон сфотографирован", Toast.LENGTH_SHORT).show()
+        } else {
+            pendingPhotoPath = ""
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -85,7 +108,7 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
         }
 
         val header = TextView(this).apply {
-            text = "Склад-Гео: 4 площадки"
+            text = "Склад Гепард: 4 площадки"
             textSize = 18f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#0F172A"))
@@ -106,11 +129,11 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
 
         val gridRow1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 310)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 300)
         }
         val gridRow2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 310).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 300).apply {
                 topMargin = 8
             }
         }
@@ -136,7 +159,7 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
         }
 
         val addBtn = Button(this).apply {
-            text = "+ Добавить метку"
+            text = "+ Метка / Талон"
             setBackgroundColor(Color.parseColor("#2563EB"))
             setTextColor(Color.WHITE)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = 6 }
@@ -148,7 +171,7 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
             setBackgroundColor(Color.parseColor("#0F766E"))
             setTextColor(Color.WHITE)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            setOnClickListener { speakText("Проверка голоса. Склад Гео готов к работе.") }
+            setOnClickListener { speakText("Проверка голоса. Склад Гепард готов к работе.") }
         }
         btnRow.addView(addBtn)
         btnRow.addView(testVoiceBtn)
@@ -169,7 +192,8 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
     private fun checkPermissions() {
         val perms = mutableListOf(
             Manifest.permission.ACCESS_FINE_LOCATION,
-            Manifest.permission.ACCESS_COARSE_LOCATION
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+            Manifest.permission.CAMERA
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             perms.add(Manifest.permission.ACTIVITY_RECOGNITION)
@@ -268,11 +292,7 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
             }
             Sensor.TYPE_STEP_COUNTER -> {
                 val count = event.values.firstOrNull()?.toInt() ?: return
-                if (totalSteps == 0) {
-                    totalSteps = 1
-                } else {
-                    totalSteps = count
-                }
+                totalSteps = if (totalSteps == 0) 1 else count
                 applyStepOffset()
             }
         }
@@ -338,6 +358,23 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
             .show()
     }
 
+    private fun launchTalonCamera() {
+        if (ActivityCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), 1002)
+            Toast.makeText(this, "Разрешите доступ к камере и нажмите ещё раз", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            val dir = File(filesDir, "talons").apply { if (!exists()) mkdirs() }
+            val photoFile = File(dir, "talon_${System.currentTimeMillis()}.jpg")
+            pendingPhotoPath = photoFile.absolutePath
+            pendingPhotoUri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", photoFile)
+            takePictureLauncher.launch(pendingPhotoUri!!)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Ошибка камеры: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun checkProximityAndSpeak() {
         if (!hasLocation || !ttsReady) return
         val now = System.currentTimeMillis()
@@ -345,7 +382,7 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
             val dist = distanceMeters(fusedLat, fusedLon, p.lat, p.lon)
             if (dist <= speakRadiusMeters && (now - p.lastSpokenMs > speakCooldownMs)) {
                 p.lastSpokenMs = now
-                speakText("Найдено. Клиент ${p.client}. Товар: ${p.itemType}. Площадка номер ${p.yard}.")
+                speakText("Склад Гепард. Клиент ${p.client}. Товар: ${p.itemType}. Площадка номер ${p.yard}.")
             }
         }
     }
@@ -361,12 +398,14 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
             return
         }
 
+        pendingPhotoPath = ""
+
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(40, 20, 40, 10)
         }
 
-        val clientInput = EditText(this).apply { hint = "Фамилия клиента" }
+        val clientInput = EditText(this).apply { hint = "Фамилия клиента (с талона)" }
         val typeInput = EditText(this).apply { hint = "Тип товара (напр. Металлочерепица)" }
 
         val yardLabel = TextView(this).apply {
@@ -381,10 +420,31 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
             )
         }
 
+        val camBtn = Button(this).apply {
+            text = "📷 Сфотографировать талон"
+            setBackgroundColor(Color.parseColor("#D97706"))
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 16 }
+            setOnClickListener { launchTalonCamera() }
+        }
+
+        val preview = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 240
+            ).apply { topMargin = 12 }
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            visibility = View.GONE
+        }
+        dialogPhotoPreview = preview
+
         layout.addView(clientInput)
         layout.addView(typeInput)
         layout.addView(yardLabel)
         layout.addView(yardSpinner)
+        layout.addView(camBtn)
+        layout.addView(preview)
 
         AlertDialog.Builder(this)
             .setTitle("Новая метка (точность ±${lastGpsAccuracy.roundToInt()} м)")
@@ -401,15 +461,47 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
                         itemType = type,
                         yard = yard,
                         lat = fusedLat,
-                        lon = fusedLon
+                        lon = fusedLon,
+                        photoPath = pendingPhotoPath
                     )
                 )
                 savePoints()
                 refreshUI()
                 Toast.makeText(this, "Сохранено на Площадку $yard", Toast.LENGTH_SHORT).show()
+                dialogPhotoPreview = null
             }
-            .setNegativeButton("Отмена", null)
+            .setNegativeButton("Отмена") { _, _ -> dialogPhotoPreview = null }
             .show()
+    }
+
+    private fun showFullPhotoDialog(point: CargoPoint) {
+        if (point.photoPath.isEmpty()) return
+        val file = File(point.photoPath)
+        if (!file.exists()) {
+            Toast.makeText(this, "Фото талона не найдено", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val bmp = decodeScaledBitmap(point.photoPath, 1024)
+        val img = ImageView(this).apply {
+            setImageBitmap(bmp)
+            adjustViewBounds = true
+            setPadding(16, 16, 16, 16)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("${point.client} — ${point.itemType} (Пл.${point.yard})")
+            .setView(img)
+            .setPositiveButton("Закрыть", null)
+            .show()
+    }
+
+    private fun decodeScaledBitmap(path: String, maxSize: Int): Bitmap? {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, opts)
+        var sample = 1
+        while (opts.outWidth / sample > maxSize || opts.outHeight / sample > maxSize) {
+            sample *= 2
+        }
+        return BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
     }
 
     private fun refreshUI() {
@@ -423,110 +515,4 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
             )
         }
 
-        listContainer.removeAllViews()
-        val sorted = if (hasLocation) {
-            points.sortedBy { distanceMeters(fusedLat, fusedLon, it.lat, it.lon) }
-        } else points
-
-        if (sorted.isEmpty()) {
-            listContainer.addView(TextView(this).apply {
-                text = "Нет меток. Встаньте у товара и нажмите «+ Добавить метку»."
-                gravity = Gravity.CENTER
-                setPadding(16, 24, 16, 16)
-            })
-            return
-        }
-
-        for (p in sorted) {
-            val distStr = if (hasLocation) {
-                val d = distanceMeters(fusedLat, fusedLon, p.lat, p.lon)
-                if (d < 10) String.format(Locale.US, "%.1f м", d) else "${d.roundToInt()} м"
-            } else "— м"
-
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setBackgroundColor(Color.WHITE)
-                setPadding(20, 14, 20, 14)
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = 8 }
-            }
-
-            val info = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            info.addView(TextView(this).apply {
-                text = "[Пл.${p.yard}] ${p.client} — ${p.itemType}"
-                textSize = 15f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#0F172A"))
-            })
-            info.addView(TextView(this).apply {
-                text = "До товара: $distStr"
-                textSize = 13f
-                setTextColor(Color.parseColor("#2563EB"))
-            })
-
-            val delBtn = Button(this).apply {
-                text = "✕"
-                setBackgroundColor(Color.TRANSPARENT)
-                setTextColor(Color.parseColor("#DC2626"))
-                setOnClickListener {
-                    points.removeAll { it.id == p.id }
-                    savePoints()
-                    refreshUI()
-                }
-            }
-            card.addView(info)
-            card.addView(delBtn)
-            listContainer.addView(card)
-        }
-    }
-
-    private fun savePoints() {
-        val arr = JSONArray()
-        for (p in points) {
-            arr.put(JSONObject().apply {
-                put("id", p.id)
-                put("client", p.client)
-                put("itemType", p.itemType)
-                put("yard", p.yard)
-                put("lat", p.lat)
-                put("lon", p.lon)
-            })
-        }
-        getSharedPreferences("sklad_geo_4", Context.MODE_PRIVATE).edit().putString("points", arr.toString()).apply()
-    }
-
-    private fun loadPoints() {
-        val raw = getSharedPreferences("sklad_geo_4", Context.MODE_PRIVATE).getString("points", null) ?: return
-        try {
-            val arr = JSONArray(raw)
-            points.clear()
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                points.add(CargoPoint(
-                    id = o.getString("id"),
-                    client = o.getString("client"),
-                    itemType = o.getString("itemType"),
-                    yard = o.optInt("yard", 1),
-                    lat = o.getDouble("lat"),
-                    lon = o.getDouble("lon")
-                ))
-            }
-        } catch (_: Exception) {}
-    }
-
-    private fun distanceMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
-        val res = FloatArray(1)
-        Location.distanceBetween(lat1, lon1, lat2, lon2, res)
-        return res[0].toDouble()
-    }
-
-    override fun onInit(status: Int) {
-        if (status == TextToSpeech.SUCCESS) {
-            val locale = Locale("ru", "RU")
-            tts.language = locale
-            tts.setSpeechRate(0.90f)
-            tts.setPitch
+        listContain
