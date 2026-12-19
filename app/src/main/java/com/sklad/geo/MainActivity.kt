@@ -410,7 +410,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         comparisonPhotos[yard][side].add(item)
                         saveState()
                         refreshUI()
-                        showComparisonDialog(baseline, item)
+                        showComparisonDialog(baseline, item, yard, side)
                     }
                 }
             }
@@ -767,7 +767,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val labels = history.mapIndexed { index, item -> "${index + 1}. ${formatter.format(Date(item.timestamp))}" }.toTypedArray()
         AlertDialog.Builder(this)
             .setTitle("История фотографий — ${history.size}")
-            .setItems(labels) { _, which -> showComparisonDialog(baselinePath, history[which]) }
+            .setItems(labels) { _, which -> showComparisonDialog(baselinePath, history[which], activeYard, activeSide) }
             .setPositiveButton("Снять новое фото") { _, _ ->
                 launchCamera(CaptureTarget.COMPARISON, "compare_${activeYard}_${activeSide + 1}")
             }
@@ -775,7 +775,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             .show()
     }
 
-    private fun showComparisonDialog(baselinePath: String, comparison: PhotoComparison) {
+    private fun showComparisonDialog(baselinePath: String, comparison: PhotoComparison, yard: Int, side: Int) {
         val oldBitmap = decodeScaled(baselinePath, 1100)
         val newBitmap = decodeScaled(comparison.path, 1100)
         if (oldBitmap == null || newBitmap == null) {
@@ -784,8 +784,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             Toast.makeText(this, "Не удалось открыть обе фотографии", Toast.LENGTH_SHORT).show()
             return
         }
-        val currentPins = pins.filter { it.yard == captureYard && it.side == captureSide }
-            .ifEmpty { pins.filter { it.yard == activeYard && it.side == activeSide } }
+        val currentPins = pins.filter { it.yard == yard && it.side == side }
         val moved = currentPins.count { pin ->
             val point = comparison.pinPositions[pin.id]
             point != null && hypot(point.first - pin.nx, point.second - pin.ny) > 0.015f
@@ -862,10 +861,10 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             .setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton("Готово", null)
             .setNeutralButton("История") { _, _ ->
-                showComparisonHistory(baselinePath, comparisonPhotos[captureYard][captureSide])
+                showComparisonHistory(baselinePath, comparisonPhotos[yard][side])
             }
             .setNegativeButton("Снять ещё") { _, _ ->
-                launchCamera(CaptureTarget.COMPARISON, "compare_${captureYard}_${captureSide + 1}")
+                launchCamera(CaptureTarget.COMPARISON, "compare_${yard}_${side + 1}")
             }.show()
     }
 
