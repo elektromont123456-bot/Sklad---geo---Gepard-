@@ -581,11 +581,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             })
             layout.addView(talonScroll)
         } else {
-            layout.addView(TextView(this).apply {
+            val emptyText = TextView(this).apply {
                 text = "Текст талона ещё не распознан. Нажмите «Фото талона», чтобы добавить снимок."
                 textSize = 16f
                 setPadding(0, 12, 0, 12)
-            })
+            }
+            talonTextRef = emptyText
+            layout.addView(emptyText)
         }
         if (pin.talonPath.isNotEmpty() && File(pin.talonPath).exists()) {
             layout.addView(ImageView(this).apply {
