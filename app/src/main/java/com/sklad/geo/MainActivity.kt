@@ -3,7 +3,6 @@ package com.sklad.geo
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.*
 import android.hardware.Sensor
@@ -16,9 +15,8 @@ import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.provider.MediaStore
 import android.speech.tts.TextToSpeech
-import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.*
@@ -38,11 +36,25 @@ data class CargoPoint(
     val client: String,
     val itemType: String,
     val yard: Int,
+    val row: Int,
+    val col: Int,
     val lat: Double,
     val lon: Double,
     val photoPath: String = "",
     var lastSpokenMs: Long = 0L
 )
+
+data class GridCellItem(
+    val yard: Int,
+    val row: Int,
+    val col: Int,
+    var client: String = "",
+    var itemType: String = "",
+    var photoPath: String = ""
+) {
+    val isOccupied: Boolean
+        get() = client.isNotBlank() || itemType.isNotBlank() || photoPath.isNotBlank()
+}
 
 class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener, TextToSpeech.OnInitListener {
 
@@ -52,12 +64,19 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
     private var ttsReady = false
 
     private val points = mutableListOf<CargoPoint>()
+    private val gridRows = 4
+    private val gridCols = 5
+    private val gridCells = mutableListOf<GridCellItem>()
+    private var activeGridYard = 1
 
     private var fusedLat = 0.0
     private var fusedLon = 0.0
     private var hasLocation = false
     private var lastGpsAccuracy = 999f
     private var lastProvider = "нет"
+    private var lastGpsTimeMs = 0L
+    private var lastUiUpdateMs = 0L
+    private val recentFixes = ArrayDeque<Location>()
 
     private var stepSensor: Sensor? = null
     private var rotationSensor: Sensor? = null
@@ -68,12 +87,12 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
 
     private lateinit var statusText: TextView
     private val yardMaps = mutableListOf<YardMapView>()
-    private lateinit var listContainer: LinearLayout
+    private val yardTabButtons = mutableListOf<Button>()
+    private lateinit var mainGridView: YardGridView
 
     private val speakRadiusMeters = 1.0
     private val speakCooldownMs = 15_000L
 
-    // Переменные для съёмки талона
     private var pendingPhotoPath: String = ""
     private var pendingPhotoUri: Uri? = null
     private var dialogPhotoPreview: ImageView? = null
@@ -99,7 +118,9 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
             ?: sensorManager.getDefaultSensor(Sensor.TYPE_STEP_COUNTER)
         rotationSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
 
+        initEmptyGrid()
         loadPoints()
+        loadGridCells()
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -127,21 +148,26 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
         }
         root.addView(statusText)
 
+        // 4 мини-карты сверху
         val gridRow1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 300)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 240)
         }
         val gridRow2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 300).apply {
-                topMargin = 8
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 240).apply {
+                topMargin = 6
             }
         }
 
         for (i in 1..4) {
             val mapView = YardMapView(this, i).apply {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-                    if (i == 1 || i == 3) rightMargin = 8
+                    if (i == 1 || i == 3) rightMargin = 6
+                }
+                setOnClickListener {
+                    activeGridYard = i
+                    refreshUI()
                 }
             }
             yardMaps.add(mapView)
@@ -150,11 +176,15 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
         root.addView(gridRow1)
         root.addView(gridRow2)
 
+        // Кнопки действий
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = 10
-                bottomMargin = 8
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = 8
+                bottomMargin = 6
             }
         }
 
@@ -162,31 +192,73 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
             text = "+ Метка / Талон"
             setBackgroundColor(Color.parseColor("#2563EB"))
             setTextColor(Color.WHITE)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = 6 }
-            setOnClickListener { showAddDialog() }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = 6
+            }
+            setOnClickListener { showAddDialog(activeGridYard, 0, 0) }
         }
 
         val testVoiceBtn = Button(this).apply {
             text = "Тест голоса"
             setBackgroundColor(Color.parseColor("#0F766E"))
             setTextColor(Color.WHITE)
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
             setOnClickListener { speakText("Проверка голоса. Склад Гепард готов к работе.") }
         }
         btnRow.addView(addBtn)
         btnRow.addView(testVoiceBtn)
         root.addView(btnRow)
 
-        val scrollView = ScrollView(this).apply {
+        // Вкладки площадок над основной сеткой внизу
+        val tabsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = 6 }
+        }
+        for (yard in 1..4) {
+            val tabBtn = Button(this).apply {
+                text = "Пл. $yard"
+                textSize = 12f
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (yard < 4) rightMargin = 4
+                }
+                setOnClickListener {
+                    activeGridYard = yard
+                    refreshUI()
+                }
+            }
+            yardTabButtons.add(tabBtn)
+            tabsRow.addView(tabBtn)
+        }
+        root.addView(tabsRow)
+
+        // Основной режим снизу: сетка ячеек выбранной площадки
+        mainGridView = YardGridView(this, activeGridYard, gridRows, gridCols) { r, c ->
+            showCellDialog(activeGridYard, r, c)
+        }.apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
-        listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        scrollView.addView(listContainer)
-        root.addView(scrollView)
+        root.addView(mainGridView)
 
         setContentView(root)
         checkPermissions()
         refreshUI()
+    }
+
+    private fun initEmptyGrid() {
+        gridCells.clear()
+        for (y in 1..4) {
+            for (r in 0 until gridRows) {
+                for (c in 0 until gridCols) {
+                    gridCells.add(GridCellItem(y, r, c))
+                }
+            }
+        }
     }
 
     private fun checkPermissions() {
@@ -247,7 +319,7 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
         }
 
         if (bestLast != null) {
-            onLocationChanged(bestLast)
+            acceptGpsLocation(bestLast)
         }
 
         if (hasStepPermission) {
@@ -259,22 +331,27 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
     }
 
     override fun onLocationChanged(location: Location) {
-        lastGpsAccuracy = if (location.hasAccuracy()) location.accuracy else 50f
-        lastProvider = location.provider ?: "geo"
-        if (!hasLocation) {
-            fusedLat = location.latitude
-            fusedLon = location.longitude
-            hasLocation = true
-        } else {
-            val weight = when {
-                lastGpsAccuracy <= 3f -> 0.65
-                lastGpsAccuracy <= 10f -> 0.35
-                else -> 0.15
-            }
-            fusedLat += (location.latitude - fusedLat) * weight
-            fusedLon += (location.longitude - fusedLon) * weight
-        }
-        updateStatusAndCheck()
+        acceptGpsLocation(location)
+    }
+
+    private fun acceptGpsLocation(loc: Location) {
+        val acc = if (loc.hasAccuracy()) loc.accuracy else 99f
+        if (loc.provider == LocationManager.NETWORK_PROVIDER && hasLocation) return
+        if (hasLocation && acc > 15f && System.currentTimeMillis() - lastGpsTimeMs < 10_000L) return
+
+        recentFixes.addLast(loc)
+        if (recentFixes.size > 5) recentFixes.removeFirst()
+
+        val medLat = recentFixes.map { it.latitude }.sorted()[recentFixes.size / 2]
+        val medLon = recentFixes.map { it.longitude }.sorted()[recentFixes.size / 2]
+
+        fusedLat = medLat
+        fusedLon = medLon
+        lastGpsAccuracy = acc
+        lastProvider = loc.provider ?: "geo"
+        lastGpsTimeMs = System.currentTimeMillis()
+        hasLocation = true
+        throttledRefresh()
     }
 
     override fun onSensorChanged(event: SensorEvent) {
@@ -299,16 +376,26 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
     }
 
     private fun applyStepOffset() {
-        if (hasLocation) {
-            val dNorth = stepLengthMeters * cos(currentAzimuthRad.toDouble())
-            val dEast = stepLengthMeters * sin(currentAzimuthRad.toDouble())
-            fusedLat += dNorth / 111320.0
-            fusedLon += dEast / (111320.0 * cos(Math.toRadians(fusedLat)))
+        val gpsStale = System.currentTimeMillis() - lastGpsTimeMs > 3500L
+        if (!hasLocation || (!gpsStale && lastGpsAccuracy <= 8f)) {
+            throttledRefresh()
+            return
         }
-        updateStatusAndCheck()
+        val dNorth = stepLengthMeters * cos(currentAzimuthRad.toDouble())
+        val dEast = stepLengthMeters * sin(currentAzimuthRad.toDouble())
+        fusedLat += dNorth / 111320.0
+        fusedLon += dEast / (111320.0 * cos(Math.toRadians(fusedLat)))
+        throttledRefresh()
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
+    private fun throttledRefresh() {
+        val now = System.currentTimeMillis()
+        if (now - lastUiUpdateMs < 300L) return
+        lastUiUpdateMs = now
+        updateStatusAndCheck()
+    }
 
     private fun updateStatusAndCheck() {
         val gpsEnabled = locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)
@@ -325,7 +412,7 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
             !hasStepPermission -> "нет прав шагов"
             else -> "шагов: $totalSteps"
         }
-        statusText.text = "$locPart | $stepPart | Азимут: $deg° | Меток: ${points.size}"
+        statusText.text = "$locPart | $stepPart | Азимут: $deg° | Пл.$activeGridYard"
         checkProximityAndSpeak()
         refreshUI()
     }
@@ -350,6 +437,7 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
                     fusedLon = lon
                     lastGpsAccuracy = 10f
                     lastProvider = "ручной"
+                    lastGpsTimeMs = System.currentTimeMillis()
                     hasLocation = true
                     updateStatusAndCheck()
                 }
@@ -392,12 +480,7 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
         tts.speak(text, TextToSpeech.QUEUE_ADD, null, UUID.randomUUID().toString())
     }
 
-    private fun showAddDialog() {
-        if (!hasLocation) {
-            Toast.makeText(this, "Нет координат. Включите сеть/GPS или зажмите строку статуса.", Toast.LENGTH_LONG).show()
-            return
-        }
-
+    private fun showAddDialog(defaultYard: Int, defaultRow: Int, defaultCol: Int) {
         pendingPhotoPath = ""
 
         val layout = LinearLayout(this).apply {
@@ -408,16 +491,31 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
         val clientInput = EditText(this).apply { hint = "Фамилия клиента (с талона)" }
         val typeInput = EditText(this).apply { hint = "Тип товара (напр. Металлочерепица)" }
 
-        val yardLabel = TextView(this).apply {
-            text = "Выберите площадку (1–4):"
-            setPadding(0, 12, 0, 4)
-        }
         val yardSpinner = Spinner(this).apply {
             adapter = ArrayAdapter(
                 this@MainActivity,
                 android.R.layout.simple_spinner_dropdown_item,
                 listOf("Площадка 1", "Площадка 2", "Площадка 3", "Площадка 4")
             )
+            setSelection((defaultYard - 1).coerceIn(0, 3))
+        }
+
+        val rowSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                (1..gridRows).map { "Ряд $it" }
+            )
+            setSelection(defaultRow.coerceIn(0, gridRows - 1))
+        }
+
+        val colSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                (1..gridCols).map { "Ячейка $it" }
+            )
+            setSelection(defaultCol.coerceIn(0, gridCols - 1))
         }
 
         val camBtn = Button(this).apply {
@@ -425,15 +523,16 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
             setBackgroundColor(Color.parseColor("#D97706"))
             setTextColor(Color.WHITE)
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 16 }
-            setOnClickListener { launchTalonCamera() }
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 14 }
+           setOnClickListener { launchTalonCamera() }
         }
 
         val preview = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 240
-            ).apply { topMargin = 12 }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 220).apply {
+                topMargin = 10
+            }
             scaleType = ImageView.ScaleType.CENTER_CROP
             visibility = View.GONE
         }
@@ -441,56 +540,101 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
 
         layout.addView(clientInput)
         layout.addView(typeInput)
-        layout.addView(yardLabel)
         layout.addView(yardSpinner)
+        layout.addView(rowSpinner)
+        layout.addView(colSpinner)
         layout.addView(camBtn)
         layout.addView(preview)
 
         AlertDialog.Builder(this)
-            .setTitle("Новая метка (точность ±${lastGpsAccuracy.roundToInt()} м)")
+            .setTitle("Новая метка в сетке")
             .setView(layout)
             .setPositiveButton("Сохранить") { _, _ ->
                 val client = clientInput.text.toString().trim().ifEmpty { "Без фамилии" }
                 val type = typeInput.text.toString().trim().ifEmpty { "Товар" }
                 val yard = yardSpinner.selectedItemPosition + 1
+                val row = rowSpinner.selectedItemPosition
+                val col = colSpinner.selectedItemPosition
 
-                points.add(
-                    CargoPoint(
-                        id = UUID.randomUUID().toString(),
-                        client = client,
-                        itemType = type,
-                        yard = yard,
-                        lat = fusedLat,
-                        lon = fusedLon,
-                        photoPath = pendingPhotoPath
+                val cell = gridCells.first { it.yard == yard && it.row == row && it.col == col }
+                if (cell.photoPath.isNotEmpty() && cell.photoPath != pendingPhotoPath) {
+                    File(cell.photoPath).delete()
+                }
+                cell.client = client
+                cell.itemType = type
+                cell.photoPath = pendingPhotoPath
+
+                if (hasLocation) {
+                    points.add(
+                        CargoPoint(
+                            id = UUID.randomUUID().toString(),
+                            client = client,
+                            itemType = type,
+                            yard = yard,
+                            row = row,
+                            col = col,
+                            lat = fusedLat,
+                            lon = fusedLon,
+                            photoPath = pendingPhotoPath
+                        )
                     )
-                )
-                savePoints()
+                    savePoints()
+                }
+
+                activeGridYard = yard
+                saveGridCells()
                 refreshUI()
-                Toast.makeText(this, "Сохранено на Площадку $yard", Toast.LENGTH_SHORT).show()
                 dialogPhotoPreview = null
+                Toast.makeText(this, "Пл.$yard, Р${row + 1}-Я${col + 1} сохранено", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("Отмена") { _, _ -> dialogPhotoPreview = null }
             .show()
     }
 
-    private fun showFullPhotoDialog(point: CargoPoint) {
-        if (point.photoPath.isEmpty()) return
-        val file = File(point.photoPath)
-        if (!file.exists()) {
-            Toast.makeText(this, "Фото талона не найдено", Toast.LENGTH_SHORT).show()
+    private fun showCellDialog(yard: Int, row: Int, col: Int) {
+        val cell = gridCells.first { it.yard == yard && it.row == row && it.col == col }
+        if (!cell.isOccupied) {
+            showAddDialog(yard, row, col)
             return
         }
-        val bmp = decodeScaledBitmap(point.photoPath, 1024)
-        val img = ImageView(this).apply {
-            setImageBitmap(bmp)
-            adjustViewBounds = true
-            setPadding(16, 16, 16, 16)
+
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 20, 40, 10)
         }
+        layout.addView(TextView(this).apply {
+            text = "Клиент: ${cell.client}\nТовар: ${cell.itemType}\nМесто: Пл.$yard, Ряд ${row + 1}, Ячейка ${col + 1}"
+            textSize = 15f
+        })
+
+        if (cell.photoPath.isNotEmpty() && File(cell.photoPath).exists()) {
+            val img = ImageView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 320).apply {
+                    topMargin = 14
+                }
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setImageBitmap(decodeScaledBitmap(cell.photoPath, 900))
+            }
+            layout.addView(img)
+        }
+
         AlertDialog.Builder(this)
-            .setTitle("${point.client} — ${point.itemType} (Пл.${point.yard})")
-            .setView(img)
-            .setPositiveButton("Закрыть", null)
+            .setTitle("Склад Гепард — Р${row + 1}-Я${col + 1}")
+            .setView(layout)
+            .setPositiveButton("Озвучить") { _, _ ->
+                speakText("Склад Гепард. Клиент ${cell.client}. Товар: ${cell.itemType}. Площадка $yard, ряд ${row + 1}, ячейка ${col + 1}.")
+            }
+            .setNeutralButton("Освободить") { _, _ ->
+                if (cell.photoPath.isNotEmpty()) File(cell.photoPath).delete()
+                cell.client = ""
+                cell.itemType = ""
+                cell.photoPath = ""
+                points.removeAll { it.yard == yard && it.row == row && it.col == col }
+                savePoints()
+                saveGridCells()
+                refreshUI()
+            }
+            .setNegativeButton("Закрыть", null)
             .show()
     }
 
@@ -513,81 +657,53 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
                 userLon = fusedLon,
                 pts = points.filter { it.yard == yardNum }
             )
+            val isActive = yardNum == activeGridYard
+            yardTabButtons[i].setBackgroundColor(
+                Color.parseColor(if (isActive) "#1D4ED8" else "#CBD5E1")
+            )
+            yardTabButtons[i].setTextColor(
+                Color.parseColor(if (isActive) "#FFFFFF" else "#0F172A")
+            )
         }
 
-        listContainer.removeAllViews()
-        val sorted = if (hasLocation) {
-            points.sortedBy { distanceMeters(fusedLat, fusedLon, it.lat, it.lon) }
-        } else points
+        mainGridView.setYardAndCells(
+            yard = activeGridYard,
+            items = gridCells.filter { it.yard == activeGridYard }
+        )
+    }
 
-        if (sorted.isEmpty()) {
-            listContainer.addView(TextView(this).apply {
-                text = "Нет меток. Встаньте у товара и нажмите «+ Метка / Талон»."
-                gravity = Gravity.CENTER
-                setPadding(16, 24, 16, 16)
+    private fun saveGridCells() {
+        val arr = JSONArray()
+        for (c in gridCells.filter { it.isOccupied }) {
+            arr.put(JSONObject().apply {
+                put("yard", c.yard)
+                put("row", c.row)
+                put("col", c.col)
+                put("client", c.client)
+                put("itemType", c.itemType)
+                put("photoPath", c.photoPath)
             })
-            return
         }
+        getSharedPreferences("sklad_gepard_prefs", Context.MODE_PRIVATE)
+            .edit().putString("grid_cells", arr.toString()).apply()
+    }
 
-        for (p in sorted) {
-            val distStr = if (hasLocation) {
-                val d = distanceMeters(fusedLat, fusedLon, p.lat, p.lon)
-                if (d < 10) String.format(Locale.US, "%.1f м", d) else "${d.roundToInt()} м"
-            } else "— м"
-
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setBackgroundColor(Color.WHITE)
-                setPadding(16, 12, 12, 12)
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = 8 }
+    private fun loadGridCells() {
+        val raw = getSharedPreferences("sklad_gepard_prefs", Context.MODE_PRIVATE)
+            .getString("grid_cells", null) ?: return
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val y = o.optInt("yard", 1)
+                val r = o.optInt("row", 0)
+                val c = o.optInt("col", 0)
+                val cell = gridCells.firstOrNull { it.yard == y && it.row == r && it.col == c } ?: continue
+                cell.client = o.optString("client", "")
+                cell.itemType = o.optString("itemType", "")
+                cell.photoPath = o.optString("photoPath", "")
             }
-
-            // Миниатюра фото талона, если оно есть
-            if (p.photoPath.isNotEmpty() && File(p.photoPath).exists()) {
-                val thumb = ImageView(this).apply {
-                    layoutParams = LinearLayout.LayoutParams(96, 96).apply { rightMargin = 14 }
-                    scaleType = ImageView.ScaleType.CENTER_CROP
-                    setImageBitmap(decodeScaledBitmap(p.photoPath, 160))
-                    setOnClickListener { showFullPhotoDialog(p) }
-                }
-                card.addView(thumb)
-            }
-
-            val info = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            info.addView(TextView(this).apply {
-                text = "[Пл.${p.yard}] ${p.client} — ${p.itemType}"
-                textSize = 15f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#0F172A"))
-            })
-            val photoHint = if (p.photoPath.isNotEmpty()) "  •  Талон (нажми фото)" else ""
-            info.addView(TextView(this).apply {
-                text = "До товара: $distStr$photoHint"
-                textSize = 13f
-                setTextColor(Color.parseColor("#2563EB"))
-            })
-
-            val delBtn = Button(this).apply {
-                text = "✕"
-                setBackgroundColor(Color.TRANSPARENT)
-                setTextColor(Color.parseColor("#DC2626"))
-                setOnClickListener {
-                    if (p.photoPath.isNotEmpty()) File(p.photoPath).delete()
-                    points.removeAll { it.id == p.id }
-                    savePoints()
-                    refreshUI()
-                }
-            }
-            card.addView(info)
-            card.addView(delBtn)
-            listContainer.addView(card)
-        }
+        } catch (_: Exception) {}
     }
 
     private fun savePoints() {
@@ -598,30 +714,38 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
                 put("client", p.client)
                 put("itemType", p.itemType)
                 put("yard", p.yard)
+                put("row", p.row)
+                put("col", p.col)
                 put("lat", p.lat)
                 put("lon", p.lon)
                 put("photoPath", p.photoPath)
             })
         }
-        getSharedPreferences("sklad_gepard_prefs", Context.MODE_PRIVATE).edit().putString("points", arr.toString()).apply()
+        getSharedPreferences("sklad_gepard_prefs", Context.MODE_PRIVATE)
+            .edit().putString("points", arr.toString()).apply()
     }
 
     private fun loadPoints() {
-        val raw = getSharedPreferences("sklad_gepard_prefs", Context.MODE_PRIVATE).getString("points", null) ?: return
+        val raw = getSharedPreferences("sklad_gepard_prefs", Context.MODE_PRIVATE)
+            .getString("points", null) ?: return
         try {
             val arr = JSONArray(raw)
             points.clear()
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
-                points.add(CargoPoint(
-                    id = o.getString("id"),
-                    client = o.getString("client"),
-                    itemType = o.getString("itemType"),
-                    yard = o.optInt("yard", 1),
-                    lat = o.getDouble("lat"),
-                    lon = o.getDouble("lon"),
-                    photoPath = o.optString("photoPath", "")
-                ))
+                points.add(
+                    CargoPoint(
+                        id = o.getString("id"),
+                        client = o.getString("client"),
+                        itemType = o.getString("itemType"),
+                        yard = o.optInt("yard", 1),
+                        row = o.optInt("row", 0),
+                        col = o.optInt("col", 0),
+                        lat = o.getDouble("lat"),
+                        lon = o.getDouble("lon"),
+                        photoPath = o.optString("photoPath", "")
+                    )
+                )
             }
         } catch (_: Exception) {}
     }
@@ -656,6 +780,102 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
     }
 }
 
+class YardGridView(
+    context: Context,
+    private var yardNumber: Int,
+    private val rows: Int,
+    private val cols: Int,
+    private val onCellClick: (row: Int, col: Int) -> Unit
+) : View(context) {
+
+    private var cells: List<GridCellItem> = emptyList()
+
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0F172A") }
+    private val emptyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#1E293B") }
+    private val busyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#1D4ED8") }
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#475569")
+        style = Paint.Style.STROKE
+        strokeWidth = 2f
+    }
+    private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 26f
+        typeface = Typeface.DEFAULT_BOLD
+    }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 19f
+    }
+    private val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#DBEAFE")
+        textSize = 16f
+    }
+
+    fun setYardAndCells(yard: Int, items: List<GridCellItem>) {
+        yardNumber = yard
+        cells = items
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        canvas.drawRoundRect(0f, 0f, w, h, 18f, 18f, bgPaint)
+
+        val occupied = cells.count { it.isOccupied }
+        canvas.drawText("Площадка $yardNumber — занято $occupied / ${rows * cols}", 16f, 34f, titlePaint)
+
+        val topOffset = 48f
+        val pad = 6f
+        val cellW = (w - pad * (cols + 1)) / cols
+        val cellH = (h - topOffset - pad * (rows + 1)) / rows
+
+        for (r in 0 until rows) {
+            for (c in 0 until cols) {
+                val left = pad + c * (cellW + pad)
+                val top = topOffset + pad + r * (cellH + pad)
+                val rect = RectF(left, top, left + cellW, top + cellH)
+
+                val item = cells.firstOrNull { it.row == r && it.col == c }
+                val busy = item?.isOccupied == true
+
+                canvas.drawRoundRect(rect, 10f, 10f, if (busy) busyPaint else emptyPaint)
+                canvas.drawRoundRect(rect, 10f, 10f, borderPaint)
+
+                canvas.drawText("Р${r + 1}-Я${c + 1}", left + 6f, top + 20f, subPaint)
+                if (busy && item != null) {
+                    canvas.drawText(item.client.ifBlank { "Без ФИО" }.take(10), left + 6f, top + 42f, textPaint)
+                    if (item.itemType.isNotBlank()) {
+                        canvas.drawText(item.itemType.take(10), left + 6f, top + 62f, subPaint)
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.action != MotionEvent.ACTION_UP) return true
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val topOffset = 48f
+        val pad = 6f
+        val cellW = (w - pad * (cols + 1)) / cols
+        val cellH = (h - topOffset - pad * (rows + 1)) / rows
+
+        val col = ((event.x - pad) / (cellW + pad)).toInt()
+        val row = ((event.y - topOffset - pad) / (cellH + pad)).toInt()
+        if (row in 0 until rows && col in 0 until cols) {
+            onCellClick(row, col)
+            performClick()
+        }
+        return true
+    }
+
+    override fun performClick(): Boolean = super.performClick()
+}
+
 class YardMapView(context: Context, private val yardNumber: Int) : View(context) {
     private var hasLoc = false
     private var userLat = 0.0
@@ -669,14 +889,14 @@ class YardMapView(context: Context, private val yardNumber: Int) : View(context)
     }
     private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#F8FAFC")
-        textSize = 26f
+        textSize = 24f
         typeface = Typeface.DEFAULT_BOLD
     }
     private val pointPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#38BDF8") }
     private val userPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#22C55E") }
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = 22f
+        textSize = 20f
     }
 
     fun updateData(hasLoc: Boolean, userLat: Double, userLon: Double, pts: List<CargoPoint>) {
@@ -695,8 +915,7 @@ class YardMapView(context: Context, private val yardNumber: Int) : View(context)
         canvas.drawRoundRect(0f, 0f, w, h, 16f, 16f, bgPaint)
         canvas.drawLine(w / 2f, 0f, w / 2f, h, gridPaint)
         canvas.drawLine(0f, h / 2f, w, h / 2f, gridPaint)
-
-        canvas.drawText("Площадка $yardNumber (${points.size})", 14f, 30f, titlePaint)
+        canvas.drawText("Пл. $yardNumber (${points.size})", 12f, 28f, titlePaint)
 
         if (points.isEmpty() && !hasLoc) return
 
@@ -704,27 +923,26 @@ class YardMapView(context: Context, private val yardNumber: Int) : View(context)
         val centerLon = if (points.isNotEmpty()) points.map { it.lon }.average() else userLon
         val scaleMeters = 45f
         val cx = w / 2f
-        val cy = h / 2f + 12f
-        val maxR = min(w, h) / 2f - 28f
+        val cy = h / 2f + 10f
+        val maxR = min(w, h) / 2f - 24f
 
         for (p in points) {
             val dy = (p.lat - centerLat) * 111320.0
             val dx = (p.lon - centerLon) * 111320.0 * cos(Math.toRadians(centerLat))
-            val px = (cx + (dx / scaleMeters) * maxR).toFloat().coerceIn(16f, w - 16f)
-            val py = (cy - (dy / scaleMeters) * maxR).toFloat().coerceIn(44f, h - 16f)
+            val px = (cx + (dx / scaleMeters) * maxR).toFloat().coerceIn(14f, w - 14f)
+            val py = (cy - (dy / scaleMeters) * maxR).toFloat().coerceIn(38f, h - 14f)
 
-            canvas.drawCircle(px, py, 8f, pointPaint)
-            canvas.drawText(p.client.take(10), px + 10f, py + 7f, labelPaint)
+            canvas.drawCircle(px, py, 7f, pointPaint)
+            canvas.drawText(p.client.take(10), px + 9f, py + 6f, labelPaint)
         }
 
         if (hasLoc) {
             val dy = (userLat - centerLat) * 111320.0
             val dx = (userLon - centerLon) * 111320.0 * cos(Math.toRadians(centerLat))
-            val dist = hypot(dx, dy)
-            if (dist <= scaleMeters * 1.4) {
-                val ux = (cx + (dx / scaleMeters) * maxR).toFloat().coerceIn(12f, w - 12f)
-                val uy = (cy - (dy / scaleMeters) * maxR).toFloat().coerceIn(40f, h - 12f)
-                canvas.drawCircle(ux, uy, 8f, userPaint)
+            if (hypot(dx, dy) <= scaleMeters * 1.4) {
+                val ux = (cx + (dx / scaleMeters) * maxR).toFloat().coerceIn(10f, w - 10f)
+                val uy = (cy - (dy / scaleMeters) * maxR).toFloat().coerceIn(36f, h - 10f)
+                canvas.drawCircle(ux, uy, 7f, userPaint)
             }
         }
     }
