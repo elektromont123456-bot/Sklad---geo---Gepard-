@@ -27,6 +27,16 @@ jobs:
         with:
           gradle-version: '8.4'
 
+      - name: Download offline OCR language models
+        run: |
+          mkdir -p app/src/main/assets/tessdata
+          for lang in rus ukr eng; do
+            curl --fail --location --retry 3 --retry-delay 2 \
+              "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/${lang}.traineddata" \
+              --output "app/src/main/assets/tessdata/${lang}.traineddata"
+            test "$(stat -c%s "app/src/main/assets/tessdata/${lang}.traineddata")" -gt 500000
+          done
+
       - name: Build Debug APK
         run: gradle assembleDebug
 
