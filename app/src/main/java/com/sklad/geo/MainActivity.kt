@@ -1319,6 +1319,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 for (lang in listOf("rus", "ukr", "eng")) {
                     val model = File(tessdata, "$lang.traineddata")
                     if (!model.exists() || model.length() < 500_000L) {
+                        // Prefer models bundled in the APK so OCR also works without mobile internet.
+                        try {
+                            assets.open("tessdata/$lang.traineddata").use { input ->
+                                FileOutputStream(model).use { output -> input.copyTo(output) }
+                            }
+                        } catch (_: Exception) { }
+                    }
+                    if (!model.exists() || model.length() < 500_000L) {
                         val temp = File(tessdata, "$lang.traineddata.part")
                         val connection = URL("https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/$lang.traineddata")
                             .openConnection() as java.net.HttpURLConnection
@@ -1353,7 +1361,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 val targetHeight = (bitmap.height * (targetWidth.toFloat() / bitmap.width))
                     .toInt().coerceAtMost(3600)
                 val enlarged = Bitmap.createScaledBitmap(bitmap, targetWidth, targetHeight, true)
-                gray = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
                 val histogram = IntArray(256)
                 val row = IntArray(targetWidth)
                 for (y in 0 until targetHeight) {
@@ -1413,7 +1420,10 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 val languages = listOf("rus+ukr+eng", "rus", "ukr", "eng")
                 val pageModes = listOf(6, 11, 4, 3)
                 search@ for (language in languages) {
-                    if (language != "rus+ukr+eng" && !tessApi.init(dataDir.absolutePath, language)) continue
+                    if (language != "rus+ukr+eng") {
+                        tessApi.end()
+                        if (!tessApi.init(dataDir.absolutePath, language)) continue
+                    }
                     for (candidate in imageVariants) {
                         for (mode in pageModes) {
                             tessApi.setPageSegMode(mode)
