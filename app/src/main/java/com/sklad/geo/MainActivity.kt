@@ -1436,7 +1436,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 val pageModes = listOf(6, 11, 4, 3)
                 search@ for (language in languages) {
                     if (language != "rus+ukr+eng") {
-                        tessApi.end()
                         if (!tessApi.init(dataDir.absolutePath, language)) continue
                     }
                     for (candidate in imageVariants) {
