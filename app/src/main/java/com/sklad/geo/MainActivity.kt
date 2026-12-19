@@ -953,7 +953,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             var bestScore = -1.0
             var bestX = -1
             var bestY = -1
-            var bestScale = 1f
 
             fun scoreAt(x: Int, y: Int, scale: Float): Double {
                 var sum = 0.0
@@ -980,12 +979,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 var x = maxOffset
                 while (x < nw - maxOffset) {
                     for (scale in scaleCandidates) {
-                        val score = scoreAt(x, y, scale.toDouble().let { it.toFloat() })
+                        val score = scoreAt(x, y, scale)
                         if (score > bestScore) {
                             bestScore = score
                             bestX = x
                             bestY = y
-                            bestScale = scale
                         }
                     }
                     x += searchStep
@@ -1105,7 +1103,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     luminance[i] = value
                     histogram[value]++
                 }
-                var total = luminance.size.toDouble()
                 var sum = 0.0
                 for (i in 0..255) sum += i * histogram[i]
                 var sumBackground = 0.0
@@ -1147,12 +1144,12 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 tessApi.setVariable("user_defined_dpi", "300")
                 tessApi.setVariable("preserve_interword_spaces", "1")
                 tessApi.setPageSegMode(6)
-                tessApi.setImage(binary)
+                tessApi.setImage(binary!!)
                 var result = tessApi.getUTF8Text().orEmpty().trim()
 
                 if (result.length < 3) {
                     tessApi.setPageSegMode(11)
-                    tessApi.setImage(gray)
+                    tessApi.setImage(gray!!)
                     result = tessApi.getUTF8Text().orEmpty().trim()
                 }
                 if (result.length < 3) {
