@@ -78,7 +78,8 @@ data class PhotoComparison(
     val path: String,
     val timestamp: Long,
     val pinPositions: Map<String, Pair<Float, Float>> = emptyMap(),
-    val matchScores: Map<String, Float> = emptyMap()
+    val matchScores: Map<String, Float> = emptyMap(),
+    val baselinePath: String = ""
 )
 
 private enum class CaptureTarget {
@@ -406,7 +407,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 val side = captureSide
                 val oldPath = sidePhotos[yard][side]
                 sidePhotos[yard][side] = path
-                if (oldPath.isNotEmpty() && oldPath != path) File(oldPath).delete()
+                val baselineStillUsed = comparisonPhotos[yard][side].any { it.baselinePath == oldPath }
+                if (oldPath.isNotEmpty() && oldPath != path && !baselineStillUsed) File(oldPath).delete()
                 if (activeYard == yard && activeSide == side) {
                     placePinMode = pins.none { it.yard == yard && it.side == side }
                 }
@@ -435,7 +437,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                             path = path,
                             timestamp = System.currentTimeMillis(),
                             pinPositions = detected.first,
-                            matchScores = detected.second
+                            matchScores = detected.second,
+                            baselinePath = baseline
                         )
                         comparisonPhotos[yard][side].add(item)
                         saveState()
@@ -772,7 +775,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 val scores = JSONObject()
                 item.matchScores.forEach { (id, score) -> scores.put(id, score.toDouble()) }
                 arr.put(JSONObject().put("path", item.path).put("timestamp", item.timestamp)
-                    .put("positions", positions).put("scores", scores))
+                    .put("positions", positions).put("scores", scores).put("baselinePath", item.baselinePath))
             }
             root.put("${y}_${s}", arr)
         }
@@ -789,7 +792,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val labels = history.mapIndexed { index, item -> "${index + 1}. ${formatter.format(Date(item.timestamp))}" }.toTypedArray()
         AlertDialog.Builder(this)
             .setTitle("История фотографий — ${history.size}")
-            .setItems(labels) { _, which -> showComparisonDialog(baselinePath, history[which], activeYard, activeSide) }
+            .setItems(labels) { _, which ->
+                val item = history[which]
+                val itemBaseline = item.baselinePath.takeIf { it.isNotEmpty() && File(it).exists() } ?: baselinePath
+                showComparisonDialog(itemBaseline, item, activeYard, activeSide)
+            }
             .setPositiveButton("Снять новое фото") { _, _ ->
                 launchCamera(CaptureTarget.COMPARISON, "compare_${activeYard}_${activeSide + 1}")
             }
@@ -1220,7 +1227,10 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                                 scores[id] = scoreObject.optDouble(id).toFloat()
                             }
                             comparisonPhotos[y][s].add(
-                                PhotoComparison(path, item.optLong("timestamp", 0L), positions, scores)
+                                PhotoComparison(
+                                    path, item.optLong("timestamp", 0L), positions, scores,
+                                    item.optString("baselinePath", "")
+                                )
                             )
                         }
                     }
