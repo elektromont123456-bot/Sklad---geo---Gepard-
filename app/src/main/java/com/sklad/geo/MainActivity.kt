@@ -521,10 +521,35 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             textSize = 15f
         })
         if (pin.talonText.isNotBlank()) {
+            val talonTextView = TextView(this).apply {
+                text = pin.talonText
+                textSize = 24f
+                setTextColor(Color.BLACK)
+                setTypeface(null, Typeface.BOLD)
+                setLineSpacing(7f, 1.08f)
+                setTextIsSelectable(true)
+                setPadding(18, 18, 18, 18)
+                setBackgroundColor(Color.rgb(255, 251, 235))
+            }
+            val talonScroll = ScrollView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    260
+                ).apply { topMargin = 10; bottomMargin = 10 }
+                addView(talonTextView)
+            }
             layout.addView(TextView(this).apply {
-                text = "Распознанный текст:\\n${pin.talonText}"
-                textSize = 14f
-                setPadding(0, 10, 0, 10)
+                text = "ТЕКСТ ТАЛОНА"
+                textSize = 12f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.DKGRAY)
+            })
+            layout.addView(talonScroll)
+        } else {
+            layout.addView(TextView(this).apply {
+                text = "Текст талона ещё не распознан. Нажмите «Фото талона», чтобы добавить снимок."
+                textSize = 16f
+                setPadding(0, 12, 0, 12)
             })
         }
         if (pin.talonPath.isNotEmpty() && File(pin.talonPath).exists()) {
