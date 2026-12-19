@@ -165,7 +165,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
 
         val shootSideBtn = Button(this).apply {
-            text = "📷 Фото стороны"
+            text = "📷 Фото / новое"
             textSize = 12f
             setBackgroundColor(Color.parseColor("#0F766E"))
             setTextColor(Color.WHITE)
@@ -207,11 +207,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             setOnClickListener {
                 val baseline = sidePhotos[activeYard][activeSide]
                 if (baseline.isEmpty()) Toast.makeText(this@MainActivity, "Сначала сделайте основное фото стороны", Toast.LENGTH_SHORT).show()
-                else {
-                    val history = comparisonPhotos[activeYard][activeSide]
-                    if (history.isEmpty()) launchCamera(CaptureTarget.COMPARISON, "compare_${activeYard}_${activeSide + 1}")
-                    else showComparisonDialog(baseline, history.last())
-                }
+                else showComparisonHistory(baseline, comparisonPhotos[activeYard][activeSide])
             }
         }
 
@@ -673,6 +669,24 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             root.put("${y}_${s}", arr)
         }
         return root
+    }
+
+
+    private fun showComparisonHistory(baselinePath: String, history: List<PhotoComparison>) {
+        if (history.isEmpty()) {
+            launchCamera(CaptureTarget.COMPARISON, "compare_${activeYard}_${activeSide + 1}")
+            return
+        }
+        val formatter = java.text.SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault())
+        val labels = history.mapIndexed { index, item -> "${index + 1}. ${formatter.format(Date(item.timestamp))}" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("История фотографий — ${history.size}")
+            .setItems(labels) { _, which -> showComparisonDialog(baselinePath, history[which]) }
+            .setPositiveButton("Снять новое фото") { _, _ ->
+                launchCamera(CaptureTarget.COMPARISON, "compare_${activeYard}_${activeSide + 1}")
+            }
+            .setNegativeButton("Закрыть", null)
+            .show()
     }
 
     private fun showComparisonDialog(baselinePath: String, comparison: PhotoComparison) {
