@@ -172,7 +172,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 rightMargin = 4
             }
-            setOnClickListener { launchCamera(CaptureTarget.YARD_SIDE, "yard_${activeYard}_side_${activeSide + 1}") }
+            setOnClickListener {
+                val current = sidePhotos[activeYard][activeSide]
+                if (current.isEmpty()) launchCamera(CaptureTarget.YARD_SIDE, "yard_${activeYard}_side_${activeSide + 1}")
+                else launchCamera(CaptureTarget.COMPARISON, "compare_${activeYard}_${activeSide + 1}")
+            }
         }
 
         placeModeBtn = Button(this).apply {
@@ -366,6 +370,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 if (pin != null) {
                     if (pin.talonPath.isNotEmpty() && pin.talonPath != path) File(pin.talonPath).delete()
                     pin.talonPath = path
+                    showCropAndRecognizeDialog(path) { text ->
+                        pin.talonText = text
+                        saveState()
+                        refreshUI()
+                    }
                     saveState()
                     refreshUI()
                     Toast.makeText(this, "Талон прикреплён к метке ${pin.client}", Toast.LENGTH_SHORT).show()
@@ -377,7 +386,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun showCreatePinDialog(nx: Float, ny: Float) {
         var tempTalonPath = ""
+        var tempTalonText = ""
         var previewRef: ImageView? = null
+        var talonTextRef: EditText? = null
 
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -385,6 +396,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         val clientInput = EditText(this).apply { hint = "Фамилия клиента (с талона)" }
         val itemInput = EditText(this).apply { hint = "Тип товара (напр. Металлочерепица)" }
+        val talonTextInput = EditText(this).apply { hint = "Распознанный текст талона (можно исправить)"; minLines = 3; gravity = Gravity.TOP }
+        talonTextRef = talonTextInput
         val talonBtn = Button(this).apply {
             text = "📷 Фото талона (необязательно)"
             setBackgroundColor(Color.parseColor("#D97706"))
@@ -394,6 +407,10 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     tempTalonPath = path
                     previewRef?.setImageBitmap(decodeScaled(path, 480))
                     previewRef?.visibility = View.VISIBLE
+                    showCropAndRecognizeDialog(path) { text ->
+                        tempTalonText = text
+                        talonTextRef?.setText(text)
+                    }
                 }
                 launchCamera(CaptureTarget.TALON_NEW, "talon")
             }
@@ -409,6 +426,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         layout.addView(clientInput)
         layout.addView(itemInput)
+        layout.addView(talonTextInput)
         layout.addView(talonBtn)
         layout.addView(preview)
 
@@ -426,7 +444,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     ny = ny,
                     client = client,
                     itemType = item,
-                    talonPath = tempTalonPath
+                    talonPath = tempTalonPath,
+                    talonText = talonTextInput.text.toString().trim().ifEmpty { tempTalonText }
                 )
                 pins.add(pin)
                 selectedPinId = pin.id
@@ -451,6 +470,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             text = "Клиент: ${pin.client}\nТовар: ${pin.itemType}\nМесто: Пл.${pin.yard}, Сторона ${pin.side + 1}"
             textSize = 15f
         })
+        if (pin.talonText.isNotBlank()) {
+            layout.addView(TextView(this).apply {
+                text = "Распознанный текст:\\n${pin.talonText}"
+                textSize = 14f
+                setPadding(0, 10, 0, 10)
+            })
+        }
         if (pin.talonPath.isNotEmpty() && File(pin.talonPath).exists()) {
             layout.addView(ImageView(this).apply {
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 300).apply {
@@ -730,7 +756,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 val api = TessBaseAPI()
                 if (!api.init(dataDir.absolutePath, "rus+ukr")) throw IllegalStateException("Не удалось запустить OCR")
                 api.setImage(bitmap)
-                val result = api.utF8Text.orEmpty().trim()
+                val result = api.getUTF8Text().orEmpty().trim()
                 api.end()
                 runOnUiThread {
                     if (result.isBlank()) Toast.makeText(this, "Текст не распознан. Попробуйте сделать более чёткое фото.", Toast.LENGTH_LONG).show()
