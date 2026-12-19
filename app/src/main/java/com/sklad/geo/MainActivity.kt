@@ -2,11 +2,13 @@ package com.sklad.geo
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.*
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import android.speech.tts.TextToSpeech
 import android.view.Gravity
 import android.view.MotionEvent
@@ -55,6 +57,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private var captureTarget = CaptureTarget.NONE
     private var pendingPhotoPath = ""
+    private var pendingPhotoUri: Uri? = null
     private var pendingTalonPinId: String? = null
     private var onNewTalonCaptured: ((String) -> Unit)? = null
 
@@ -66,47 +69,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var pinListContainer: LinearLayout
 
     private val takePictureLauncher = registerForActivityResult(ActivityResultContracts.TakePicture()) { success ->
-        val path = pendingPhotoPath
-        val target = captureTarget
-        captureTarget = CaptureTarget.NONE
-        pendingPhotoPath = ""
+        handleCaptureResult(success)
+    }
 
-        if (!success || path.isEmpty()) {
-            File(path).delete()
-            return@registerForActivityResult
-        }
-
-        when (target) {
-            CaptureTarget.YARD_SIDE -> {
-                val oldPath = sidePhotos[activeYard][activeSide]
-                if (oldPath.isNotEmpty() && oldPath != path) File(oldPath).delete()
-                sidePhotos[activeYard][activeSide] = path
-                placePinMode = true
-                saveState()
-                refreshUI()
-                Toast.makeText(
-                    this,
-                    "Фото Пл.$activeYard (Сторона ${activeSide + 1}) сохранено. Нажмите на товар для метки.",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
-            CaptureTarget.TALON_NEW -> {
-                onNewTalonCaptured?.invoke(path)
-                onNewTalonCaptured = null
-            }
-            CaptureTarget.TALON_EXISTING -> {
-                val pin = pins.firstOrNull { it.id == pendingTalonPinId }
-                pendingTalonPinId = null
-                if (pin != null) {
-                    if (pin.talonPath.isNotEmpty() && pin.talonPath != path) File(pin.talonPath).delete()
-                    pin.talonPath = path
-                    saveState()
-                    refreshUI()
-                    Toast.makeText(this, "Талон прикреплён к метке ${pin.client}", Toast.LENGTH_SHORT).show()
-                }
-            }
-            CaptureTarget.NONE -> Unit
-        }
+    private val legacyCameraLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        handleCaptureResult(result.resultCode == RESULT_OK)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -283,12 +250,96 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val file = File(dir, "${prefix}_${System.currentTimeMillis()}.jpg")
             pendingPhotoPath = file.absolutePath
             captureTarget = target
+
             val uri: Uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
+            pendingPhotoUri = uri
+
+            val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val resInfoList = packageManager.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+            for (info in resInfoList) {
+                grantUriPermission(
+                    info.activityInfo.packageName,
+                    uri,
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            if (resInfoList.isEmpty()) {
+                throw IllegalStateException("Камера не найдена на устройстве")
+            }
+
             takePictureLauncher.launch(uri)
         } catch (e: Exception) {
+            val fallbackUri = pendingPhotoUri
+            if (fallbackUri != null) {
+                try {
+                    val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                        putExtra(MediaStore.EXTRA_OUTPUT, fallbackUri)
+                        addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    legacyCameraLauncher.launch(intent)
+                    return
+                } catch (_: Exception) {}
+            }
             captureTarget = CaptureTarget.NONE
             pendingPhotoPath = ""
-            Toast.makeText(this, "Ошибка камеры: ${e.message}", Toast.LENGTH_SHORT).show()
+            pendingPhotoUri = null
+            Toast.makeText(this, "Ошибка камеры: ${e.localizedMessage ?: e.javaClass.simpleName}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun handleCaptureResult(success: Boolean) {
+        val path = pendingPhotoPath
+        val uri = pendingPhotoUri
+        val target = captureTarget
+        captureTarget = CaptureTarget.NONE
+        pendingPhotoPath = ""
+        pendingPhotoUri = null
+
+        if (uri != null) {
+            try {
+                revokeUriPermission(uri, Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: Exception) {}
+        }
+
+        if (!success || path.isEmpty() || !File(path).exists() || File(path).length() == 0L) {
+            if (path.isNotEmpty()) File(path).delete()
+            Toast.makeText(this, "Камера не вернула фото", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        when (target) {
+            CaptureTarget.YARD_SIDE -> {
+                val oldPath = sidePhotos[activeYard][activeSide]
+                if (oldPath.isNotEmpty() && oldPath != path) File(oldPath).delete()
+                sidePhotos[activeYard][activeSide] = path
+                placePinMode = true
+                saveState()
+                refreshUI()
+                Toast.makeText(
+                    this,
+                    "Фото Пл.$activeYard (Сторона ${activeSide + 1}) сохранено. Нажмите на товар для метки.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            CaptureTarget.TALON_NEW -> {
+                onNewTalonCaptured?.invoke(path)
+                onNewTalonCaptured = null
+            }
+            CaptureTarget.TALON_EXISTING -> {
+                val pin = pins.firstOrNull { it.id == pendingTalonPinId }
+                pendingTalonPinId = null
+                if (pin != null) {
+                    if (pin.talonPath.isNotEmpty() && pin.talonPath != path) File(pin.talonPath).delete()
+                    pin.talonPath = path
+                    saveState()
+                    refreshUI()
+                    Toast.makeText(this, "Талон прикреплён к метке ${pin.client}", Toast.LENGTH_SHORT).show()
+                }
+            }
+            CaptureTarget.NONE -> Unit
         }
     }
 
