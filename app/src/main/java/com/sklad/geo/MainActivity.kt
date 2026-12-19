@@ -1468,13 +1468,7 @@ class PhotoPinView(
     }
 
     fun setData(photoPath: String, pins: List<PhotoPin>, selectedId: String?, placingMode: Boolean) {
-        this.bitmap = if (photoPath.isNotEmpty() && File(photoPath).exists()) {
-            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(photoPath, opts)
-            var sample = 1
-            while (opts.outWidth / sample > 1600 || opts.outHeight / sample > 1600) sample *= 2
-            BitmapFactory.decodeFile(photoPath, BitmapFactory.Options().apply { inSampleSize = sample })
-        } else null
+        this.bitmap = decodeOrientedScaled(photoPath, 1600)
         this.pins = pins
         this.selectedId = selectedId
         this.placingMode = placingMode
