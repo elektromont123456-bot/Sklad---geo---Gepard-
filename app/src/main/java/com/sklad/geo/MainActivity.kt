@@ -515,4 +515,217 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
             )
         }
 
-        listContain
+        listContainer.removeAllViews()
+        val sorted = if (hasLocation) {
+            points.sortedBy { distanceMeters(fusedLat, fusedLon, it.lat, it.lon) }
+        } else points
+
+        if (sorted.isEmpty()) {
+            listContainer.addView(TextView(this).apply {
+                text = "Нет меток. Встаньте у товара и нажмите «+ Метка / Талон»."
+                gravity = Gravity.CENTER
+                setPadding(16, 24, 16, 16)
+            })
+            return
+        }
+
+        for (p in sorted) {
+            val distStr = if (hasLocation) {
+                val d = distanceMeters(fusedLat, fusedLon, p.lat, p.lon)
+                if (d < 10) String.format(Locale.US, "%.1f м", d) else "${d.roundToInt()} м"
+            } else "— м"
+
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setBackgroundColor(Color.WHITE)
+                setPadding(16, 12, 12, 12)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = 8 }
+            }
+
+            // Миниатюра фото талона, если оно есть
+            if (p.photoPath.isNotEmpty() && File(p.photoPath).exists()) {
+                val thumb = ImageView(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(96, 96).apply { rightMargin = 14 }
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    setImageBitmap(decodeScaledBitmap(p.photoPath, 160))
+                    setOnClickListener { showFullPhotoDialog(p) }
+                }
+                card.addView(thumb)
+            }
+
+            val info = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            info.addView(TextView(this).apply {
+                text = "[Пл.${p.yard}] ${p.client} — ${p.itemType}"
+                textSize = 15f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#0F172A"))
+            })
+            val photoHint = if (p.photoPath.isNotEmpty()) "  •  Талон (нажми фото)" else ""
+            info.addView(TextView(this).apply {
+                text = "До товара: $distStr$photoHint"
+                textSize = 13f
+                setTextColor(Color.parseColor("#2563EB"))
+            })
+
+            val delBtn = Button(this).apply {
+                text = "✕"
+                setBackgroundColor(Color.TRANSPARENT)
+                setTextColor(Color.parseColor("#DC2626"))
+                setOnClickListener {
+                    if (p.photoPath.isNotEmpty()) File(p.photoPath).delete()
+                    points.removeAll { it.id == p.id }
+                    savePoints()
+                    refreshUI()
+                }
+            }
+            card.addView(info)
+            card.addView(delBtn)
+            listContainer.addView(card)
+        }
+    }
+
+    private fun savePoints() {
+        val arr = JSONArray()
+        for (p in points) {
+            arr.put(JSONObject().apply {
+                put("id", p.id)
+                put("client", p.client)
+                put("itemType", p.itemType)
+                put("yard", p.yard)
+                put("lat", p.lat)
+                put("lon", p.lon)
+                put("photoPath", p.photoPath)
+            })
+        }
+        getSharedPreferences("sklad_gepard_prefs", Context.MODE_PRIVATE).edit().putString("points", arr.toString()).apply()
+    }
+
+    private fun loadPoints() {
+        val raw = getSharedPreferences("sklad_gepard_prefs", Context.MODE_PRIVATE).getString("points", null) ?: return
+        try {
+            val arr = JSONArray(raw)
+            points.clear()
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                points.add(CargoPoint(
+                    id = o.getString("id"),
+                    client = o.getString("client"),
+                    itemType = o.getString("itemType"),
+                    yard = o.optInt("yard", 1),
+                    lat = o.getDouble("lat"),
+                    lon = o.getDouble("lon"),
+                    photoPath = o.optString("photoPath", "")
+                ))
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun distanceMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+        val res = FloatArray(1)
+        Location.distanceBetween(lat1, lon1, lat2, lon2, res)
+        return res[0].toDouble()
+    }
+
+    override fun onInit(status: Int) {
+        if (status == TextToSpeech.SUCCESS) {
+            val locale = Locale("ru", "RU")
+            tts.language = locale
+            tts.setSpeechRate(0.90f)
+            tts.setPitch(1.0f)
+            val bestVoice = tts.voices?.firstOrNull {
+                it.locale.language == "ru" && !it.isNetworkConnectionRequired && it.quality >= 400
+            } ?: tts.voices?.firstOrNull { it.locale.language == "ru" }
+            if (bestVoice != null) tts.voice = bestVoice
+            ttsReady = true
+        }
+    }
+
+    override fun onDestroy() {
+        sensorManager.unregisterListener(this)
+        if (::tts.isInitialized) {
+            tts.stop()
+            tts.shutdown()
+        }
+        super.onDestroy()
+    }
+}
+
+class YardMapView(context: Context, private val yardNumber: Int) : View(context) {
+    private var hasLoc = false
+    private var userLat = 0.0
+    private var userLon = 0.0
+    private var points: List<CargoPoint> = emptyList()
+
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0F172A") }
+    private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#1E293B")
+        strokeWidth = 2f
+    }
+    private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#F8FAFC")
+        textSize = 26f
+        typeface = Typeface.DEFAULT_BOLD
+    }
+    private val pointPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#38BDF8") }
+    private val userPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#22C55E") }
+    private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 22f
+    }
+
+    fun updateData(hasLoc: Boolean, userLat: Double, userLon: Double, pts: List<CargoPoint>) {
+        this.hasLoc = hasLoc
+        this.userLat = userLat
+        this.userLon = userLon
+        this.points = pts
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+
+        canvas.drawRoundRect(0f, 0f, w, h, 16f, 16f, bgPaint)
+        canvas.drawLine(w / 2f, 0f, w / 2f, h, gridPaint)
+        canvas.drawLine(0f, h / 2f, w, h / 2f, gridPaint)
+
+        canvas.drawText("Площадка $yardNumber (${points.size})", 14f, 30f, titlePaint)
+
+        if (points.isEmpty() && !hasLoc) return
+
+        val centerLat = if (points.isNotEmpty()) points.map { it.lat }.average() else userLat
+        val centerLon = if (points.isNotEmpty()) points.map { it.lon }.average() else userLon
+        val scaleMeters = 45f
+        val cx = w / 2f
+        val cy = h / 2f + 12f
+        val maxR = min(w, h) / 2f - 28f
+
+        for (p in points) {
+            val dy = (p.lat - centerLat) * 111320.0
+            val dx = (p.lon - centerLon) * 111320.0 * cos(Math.toRadians(centerLat))
+            val px = (cx + (dx / scaleMeters) * maxR).toFloat().coerceIn(16f, w - 16f)
+            val py = (cy - (dy / scaleMeters) * maxR).toFloat().coerceIn(44f, h - 16f)
+
+            canvas.drawCircle(px, py, 8f, pointPaint)
+            canvas.drawText(p.client.take(10), px + 10f, py + 7f, labelPaint)
+        }
+
+        if (hasLoc) {
+            val dy = (userLat - centerLat) * 111320.0
+            val dx = (userLon - centerLon) * 111320.0 * cos(Math.toRadians(centerLat))
+            val dist = hypot(dx, dy)
+            if (dist <= scaleMeters * 1.4) {
+                val ux = (cx + (dx / scaleMeters) * maxR).toFloat().coerceIn(12f, w - 12f)
+                val uy = (cy - (dy / scaleMeters) * maxR).toFloat().coerceIn(40f, h - 12f)
+                canvas.drawCircle(ux, uy, 8f, userPaint)
+            }
+        }
+    }
+}
