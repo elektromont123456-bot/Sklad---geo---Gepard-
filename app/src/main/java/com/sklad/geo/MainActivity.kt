@@ -830,17 +830,21 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         sidePins: List<PhotoPin>
     ): Pair<Map<String, Pair<Float, Float>>, Map<String, Float>> {
         if (sidePins.isEmpty()) return emptyMap<String, Pair<Float, Float>>() to emptyMap()
-        val base = decodeScaled(baselinePath, 1200) ?: return emptyMap<String, Pair<Float, Float>>() to emptyMap()
-        val current = decodeScaled(currentPath, 1200) ?: return emptyMap<String, Pair<Float, Float>>() to emptyMap()
+        val base = decodeScaled(baselinePath, 1400) ?: return emptyMap<String, Pair<Float, Float>>() to emptyMap()
+        val current = decodeScaled(currentPath, 1400) ?: run {
+            base.recycle()
+            return emptyMap<String, Pair<Float, Float>>() to emptyMap()
+        }
         val bw = base.width
         val bh = base.height
         val nw = current.width
         val nh = current.height
-        if (bw < 50 || bh < 50 || nw < 50 || nh < 50) {
+        if (bw < 100 || bh < 100 || nw < 100 || nh < 100) {
             base.recycle()
             current.recycle()
             return emptyMap<String, Pair<Float, Float>>() to emptyMap()
         }
+
         val basePixels = IntArray(bw * bh)
         val currentPixels = IntArray(nw * nh)
         base.getPixels(basePixels, 0, bw, 0, 0, bw, bh)
@@ -849,79 +853,101 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             (0.299 * Color.red(pixel) + 0.587 * Color.green(pixel) + 0.114 * Color.blue(pixel)).toInt()
         val baseGray = ByteArray(basePixels.size) { gray(basePixels[it]).toByte() }
         val currentGray = ByteArray(currentPixels.size) { gray(currentPixels[it]).toByte() }
-        val offsets = intArrayOf(-18, -12, -6, 0, 6, 12, 18)
+
+        // A broad 13x13 visual fingerprint is much more distinctive than the old 7x7 sample.
+        val offsets = (-36..36 step 6).toList()
         val sampleCount = offsets.size * offsets.size
-        val searchStep = maxOf(3, minOf(nw, nh) / 260)
+        val imageScale = min(nw.toFloat() / bw, nh.toFloat() / bh)
+        val scaleCandidates = floatArrayOf(0.80f, 0.92f, 1.0f, 1.08f, 1.20f)
+        val searchStep = maxOf(5, minOf(nw, nh) / 180)
         val positions = linkedMapOf<String, Pair<Float, Float>>()
         val scores = linkedMapOf<String, Float>()
 
         for (pin in sidePins) {
-            val centerX = (pin.nx * bw).toInt().coerceIn(0, bw - 1)
-            val centerY = (pin.ny * bh).toInt().coerceIn(0, bh - 1)
-            if (centerX < 22 || centerY < 22 || centerX >= bw - 22 || centerY >= bh - 22) continue
+            val centerX = (pin.nx * bw).toInt()
+            val centerY = (pin.ny * bh).toInt()
+            if (centerX < 40 || centerY < 40 || centerX >= bw - 40 || centerY >= bh - 40) continue
+
             val template = IntArray(sampleCount)
-            var k = 0
+            var index = 0
             var templateSum = 0.0
             var templateSq = 0.0
             for (dy in offsets) for (dx in offsets) {
                 val value = baseGray[(centerY + dy) * bw + centerX + dx].toInt() and 0xff
-                template[k++] = value
+                template[index++] = value
                 templateSum += value
                 templateSq += value * value
             }
             val templateVariance = templateSq - templateSum * templateSum / sampleCount
-            if (templateVariance < 900.0) continue
+            if (templateVariance < 700.0) continue
             val templateMean = templateSum / sampleCount
+
+            val maxOffset = (36f * imageScale * 1.20f).toInt() + 2
+            if (nw <= maxOffset * 2 + 2 || nh <= maxOffset * 2 + 2) continue
             var bestScore = -1.0
             var bestX = -1
             var bestY = -1
+            var bestScale = 1f
 
-            fun scoreAt(x: Int, y: Int): Double {
+            fun scoreAt(x: Int, y: Int, scale: Float): Double {
                 var sum = 0.0
                 var sumSq = 0.0
                 var dot = 0.0
-                var index = 0
+                var k = 0
                 for (dy in offsets) for (dx in offsets) {
-                    val value = currentGray[(y + dy) * nw + x + dx].toInt() and 0xff
+                    val tx = (dx * imageScale * scale).toInt()
+                    val ty = (dy * imageScale * scale).toInt()
+                    val value = currentGray[(y + ty) * nw + x + tx].toInt() and 0xff
+                    val sample = template[k++]
                     sum += value
                     sumSq += value * value
-                    dot += value * template[index++]
+                    dot += value * sample
                 }
                 val variance = sumSq - sum * sum / sampleCount
-                if (variance < 900.0) return -1.0
+                if (variance < 700.0) return -1.0
                 val covariance = dot - sum * templateMean
                 return covariance / sqrt(templateVariance * variance)
             }
 
-            var y = 22
-            while (y < nh - 22) {
-                var x = 22
-                while (x < nw - 22) {
-                    val score = scoreAt(x, y)
-                    if (score > bestScore) {
-                        bestScore = score
-                        bestX = x
-                        bestY = y
+            var y = maxOffset
+            while (y < nh - maxOffset) {
+                var x = maxOffset
+                while (x < nw - maxOffset) {
+                    for (scale in scaleCandidates) {
+                        val score = scoreAt(x, y, scale.toDouble().let { it.toFloat() })
+                        if (score > bestScore) {
+                            bestScore = score
+                            bestX = x
+                            bestY = y
+                            bestScale = scale
+                        }
                     }
                     x += searchStep
                 }
                 y += searchStep
             }
-            if (bestX >= 0 && bestScore >= 0.58) {
+
+            // Refine the best coarse match to single-pixel precision.
+            if (bestX >= 0) {
                 val coarseX = bestX
                 val coarseY = bestY
-                for (yy in (coarseY - searchStep).coerceAtLeast(22)..(coarseY + searchStep).coerceAtMost(nh - 23)) {
-                    for (xx in (coarseX - searchStep).coerceAtLeast(22)..(coarseX + searchStep).coerceAtMost(nw - 23)) {
-                        val score = scoreAt(xx, yy)
-                        if (score > bestScore) {
-                            bestScore = score
-                            bestX = xx
-                            bestY = yy
+                for (yy in (coarseY - searchStep).coerceAtLeast(maxOffset)..(coarseY + searchStep).coerceAtMost(nh - maxOffset - 1)) {
+                    for (xx in (coarseX - searchStep).coerceAtLeast(maxOffset)..(coarseX + searchStep).coerceAtMost(nw - maxOffset - 1)) {
+                        for (scale in scaleCandidates) {
+                            val score = scoreAt(xx, yy, scale)
+                            if (score > bestScore) {
+                                bestScore = score
+                                bestX = xx
+                                bestY = yy
+                                bestScale = scale
+                            }
                         }
                     }
                 }
             }
-            if (bestX >= 0 && bestScore >= 0.62) {
+
+            // Reject weak matches rather than placing a marker on a random similar patch.
+            if (bestX >= 0 && bestScore >= 0.68) {
                 positions[pin.id] = (bestX.toFloat() / nw) to (bestY.toFloat() / nh)
                 scores[pin.id] = bestScore.toFloat()
             }
