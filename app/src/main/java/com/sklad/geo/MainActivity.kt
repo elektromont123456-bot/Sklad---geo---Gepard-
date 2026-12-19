@@ -43,7 +43,12 @@ data class PhotoPin(
     var talonText: String = ""
 )
 
-data class PhotoComparison(val path: String, val timestamp: Long)
+data class PhotoComparison(
+    val path: String,
+    val timestamp: Long,
+    val pinPositions: Map<String, Pair<Float, Float>> = emptyMap(),
+    val matchScores: Map<String, Float> = emptyMap()
+)
 
 private enum class CaptureTarget {
     NONE, YARD_SIDE, TALON_NEW, TALON_EXISTING, COMPARISON
