@@ -771,7 +771,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 if (!api.init(dataDir.absolutePath, "rus+ukr")) throw IllegalStateException("Не удалось запустить OCR")
                 api.setImage(bitmap)
                 val result = api.getUTF8Text().orEmpty().trim()
-                api.end()
+                api.recycle()
                 runOnUiThread {
                     if (result.isBlank()) Toast.makeText(this, "Текст не распознан. Попробуйте сделать более чёткое фото.", Toast.LENGTH_LONG).show()
                     else onText(result)
