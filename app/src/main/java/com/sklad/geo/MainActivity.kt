@@ -693,7 +693,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         for (y in 1..4) for (s in 0..3) {
             val arr = JSONArray()
             comparisonPhotos[y][s].forEach { item ->
-                arr.put(JSONObject().put("path", item.path).put("timestamp", item.timestamp))
+                val positions = JSONObject()
+                item.pinPositions.forEach { (id, point) ->
+                    positions.put(id, JSONArray().put(point.first.toDouble()).put(point.second.toDouble()))
+                }
+                val scores = JSONObject()
+                item.matchScores.forEach { (id, score) -> scores.put(id, score.toDouble()) }
+                arr.put(JSONObject().put("path", item.path).put("timestamp", item.timestamp)
+                    .put("positions", positions).put("scores", scores))
             }
             root.put("${y}_${s}", arr)
         }
@@ -982,9 +989,28 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     for (i in 0 until arr.length()) {
                         val item = arr.getJSONObject(i)
                         val path = item.optString("path", "")
-                        if (path.isNotEmpty() && File(path).exists()) comparisonPhotos[y][s].add(
-                            PhotoComparison(path, item.optLong("timestamp", 0L))
-                        )
+                        if (path.isNotEmpty() && File(path).exists()) {
+                            val positionObject = item.optJSONObject("positions") ?: JSONObject()
+                            val positions = linkedMapOf<String, Pair<Float, Float>>()
+                            val keys = positionObject.keys()
+                            while (keys.hasNext()) {
+                                val id = keys.next()
+                                val pair = positionObject.optJSONArray(id) ?: continue
+                                if (pair.length() >= 2) {
+                                    positions[id] = pair.optDouble(0).toFloat() to pair.optDouble(1).toFloat()
+                                }
+                            }
+                            val scoreObject = item.optJSONObject("scores") ?: JSONObject()
+                            val scores = linkedMapOf<String, Float>()
+                            val scoreKeys = scoreObject.keys()
+                            while (scoreKeys.hasNext()) {
+                                val id = scoreKeys.next()
+                                scores[id] = scoreObject.optDouble(id).toFloat()
+                            }
+                            comparisonPhotos[y][s].add(
+                                PhotoComparison(path, item.optLong("timestamp", 0L), positions, scores)
+                            )
+                        }
                     }
                 }
             } catch (_: Exception) {}
