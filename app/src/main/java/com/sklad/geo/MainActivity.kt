@@ -68,6 +68,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private val pins = mutableListOf<PhotoPin>()
     private val comparisonPhotos = Array(5) { Array(4) { mutableListOf<PhotoComparison>() } }
     private val ocrExecutor = Executors.newSingleThreadExecutor()
+    private val comparisonExecutor = Executors.newSingleThreadExecutor()
 
     private var captureTarget = CaptureTarget.NONE
     private var pendingPhotoPath = ""
@@ -211,8 +212,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             setTextColor(Color.WHITE)
             setOnClickListener {
                 val baseline = sidePhotos[activeYard][activeSide]
-                if (baseline.isEmpty()) Toast.makeText(this@MainActivity, "Сначала сделайте основное фото стороны", Toast.LENGTH_SHORT).show()
-                else showComparisonHistory(baseline, comparisonPhotos[activeYard][activeSide])
+                if (baseline.isEmpty()) {
+                    Toast.makeText(this@MainActivity, "Сначала сделайте основное фото стороны", Toast.LENGTH_SHORT).show()
+                } else {
+                    launchCamera(CaptureTarget.COMPARISON, "compare_${activeYard}_${activeSide + 1}")
+                }
             }
         }
 
@@ -360,10 +364,30 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 onNewTalonCaptured = null
             }
             CaptureTarget.COMPARISON -> {
-                comparisonPhotos[activeYard][activeSide].add(PhotoComparison(path, System.currentTimeMillis()))
-                saveState()
-                refreshUI()
-                showComparisonDialog(sidePhotos[activeYard][activeSide], comparisonPhotos[activeYard][activeSide].last())
+                val baseline = sidePhotos[activeYard][activeSide]
+                val yard = activeYard
+                val side = activeSide
+                val sidePins = pins.filter { it.yard == yard && it.side == side }.toList()
+                Toast.makeText(this, "Ищу товары на новом фото…", Toast.LENGTH_LONG).show()
+                comparisonExecutor.execute {
+                    val detected = try {
+                        findPinPositions(baseline, path, sidePins)
+                    } catch (_: Exception) {
+                        emptyMap<String, Pair<Float, Float>>() to emptyMap<String, Float>()
+                    }
+                    runOnUiThread {
+                        val item = PhotoComparison(
+                            path = path,
+                            timestamp = System.currentTimeMillis(),
+                            pinPositions = detected.first,
+                            matchScores = detected.second
+                        )
+                        comparisonPhotos[yard][side].add(item)
+                        saveState()
+                        refreshUI()
+                        showComparisonDialog(baseline, item)
+                    }
+                }
             }
             CaptureTarget.TALON_EXISTING -> {
                 val pin = pins.firstOrNull { it.id == pendingTalonPinId }
@@ -886,6 +910,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     override fun onDestroy() {
         ocrExecutor.shutdown()
+        comparisonExecutor.shutdown()
         if (::tts.isInitialized) {
             tts.stop()
             tts.shutdown()
