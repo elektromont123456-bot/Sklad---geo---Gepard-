@@ -719,42 +719,159 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun showComparisonDialog(baselinePath: String, comparison: PhotoComparison) {
-        val oldBitmap = decodeScaled(baselinePath, 1800)
-        val newBitmap = decodeScaled(comparison.path, 1800)
-        if (oldBitmap == null || newBitmap == null) {
-            Toast.makeText(this, "Не удалось открыть фотографии", Toast.LENGTH_SHORT).show()
+        val newBitmap = decodeScaled(comparison.path, 1400)
+        if (newBitmap == null) {
+            Toast.makeText(this, "Не удалось открыть новое фото", Toast.LENGTH_SHORT).show()
             return
         }
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(18, 10, 18, 10) }
-        box.addView(TextView(this).apply {
-            text = "Основное и новое фото наложены друг на друга. Ползунок меняет прозрачность. Снимайте с того же места и под тем же углом."
-            textSize = 13f
-        })
-        val compareView = PhotoCompareView(this, oldBitmap, newBitmap).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 360)
+        val currentPins = pins.filter { it.yard == activeYard && it.side == activeSide }
+        val moved = currentPins.count { pin ->
+            val point = comparison.pinPositions[pin.id]
+            point != null && hypot(point.first - pin.nx, point.second - pin.ny) > 0.025f
         }
-        box.addView(compareView)
-        box.addView(SeekBar(this).apply {
-            max = 100
-            progress = 50
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    compareView.newPhotoAlpha = progress / 100f
-                    compareView.invalidate()
-                }
-                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-            })
-        })
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(14, 8, 14, 8) }
         box.addView(TextView(this).apply {
-            text = "Новое фото: " + java.text.SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()).format(Date(comparison.timestamp))
-            textSize = 12f
+            text = "Найдено товаров: ${comparison.pinPositions.size} из ${currentPins.size}. Переместилось: $moved. Метки показаны на новом фото."
+            textSize = 14f
+            setPadding(0, 0, 0, 8)
         })
-        AlertDialog.Builder(this).setTitle("Сравнение фотографий").setView(box)
+        box.addView(PhotoComparisonPinView(this, newBitmap, currentPins, comparison.pinPositions).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 390)
+        })
+        currentPins.forEach { pin ->
+            val point = comparison.pinPositions[pin.id]
+            box.addView(TextView(this).apply {
+                text = if (point == null) {
+                    "• ${pin.client} — ${pin.itemType}: не удалось уверенно найти"
+                } else {
+                    val isMoved = hypot(point.first - pin.nx, point.second - pin.ny) > 0.025f
+                    "• ${pin.client} — ${pin.itemType}: " + if (isMoved) "перемещён" else "на прежнем месте"
+                }
+                textSize = 12f
+                setPadding(2, 2, 2, 2)
+            })
+        }
+        box.addView(TextView(this).apply {
+            text = "Снимайте примерно с того же места и под тем же углом. При плохом совпадении метка не переносится."
+            textSize = 11f
+            setPadding(0, 8, 0, 0)
+        })
+        AlertDialog.Builder(this).setTitle("Результат сравнения")
+            .setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton("Готово", null)
-            .setNeutralButton("Ещё одно фото") { _, _ ->
+            .setNeutralButton("История") { _, _ ->
+                showComparisonHistory(baselinePath, comparisonPhotos[activeYard][activeSide])
+            }
+            .setNegativeButton("Снять ещё") { _, _ ->
                 launchCamera(CaptureTarget.COMPARISON, "compare_${activeYard}_${activeSide + 1}")
             }.show()
+    }
+
+    private fun findPinPositions(
+        baselinePath: String,
+        currentPath: String,
+        sidePins: List<PhotoPin>
+    ): Pair<Map<String, Pair<Float, Float>>, Map<String, Float>> {
+        if (sidePins.isEmpty()) return emptyMap<String, Pair<Float, Float>>() to emptyMap()
+        val base = decodeScaled(baselinePath, 1200) ?: return emptyMap<String, Pair<Float, Float>>() to emptyMap()
+        val current = decodeScaled(currentPath, 1200) ?: return emptyMap<String, Pair<Float, Float>>() to emptyMap()
+        val bw = base.width
+        val bh = base.height
+        val nw = current.width
+        val nh = current.height
+        if (bw < 50 || bh < 50 || nw < 50 || nh < 50) {
+            base.recycle()
+            current.recycle()
+            return emptyMap<String, Pair<Float, Float>>() to emptyMap()
+        }
+        val basePixels = IntArray(bw * bh)
+        val currentPixels = IntArray(nw * nh)
+        base.getPixels(basePixels, 0, bw, 0, 0, bw, bh)
+        current.getPixels(currentPixels, 0, nw, 0, 0, nw, nh)
+        fun gray(pixel: Int): Int =
+            (0.299 * Color.red(pixel) + 0.587 * Color.green(pixel) + 0.114 * Color.blue(pixel)).toInt()
+        val baseGray = ByteArray(basePixels.size) { gray(basePixels[it]).toByte() }
+        val currentGray = ByteArray(currentPixels.size) { gray(currentPixels[it]).toByte() }
+        val offsets = intArrayOf(-18, -12, -6, 0, 6, 12, 18)
+        val sampleCount = offsets.size * offsets.size
+        val searchStep = maxOf(3, minOf(nw, nh) / 260)
+        val positions = linkedMapOf<String, Pair<Float, Float>>()
+        val scores = linkedMapOf<String, Float>()
+
+        for (pin in sidePins) {
+            val centerX = (pin.nx * bw).toInt().coerceIn(0, bw - 1)
+            val centerY = (pin.ny * bh).toInt().coerceIn(0, bh - 1)
+            if (centerX < 22 || centerY < 22 || centerX >= bw - 22 || centerY >= bh - 22) continue
+            val template = IntArray(sampleCount)
+            var k = 0
+            var templateSum = 0.0
+            var templateSq = 0.0
+            for (dy in offsets) for (dx in offsets) {
+                val value = baseGray[(centerY + dy) * bw + centerX + dx].toInt() and 0xff
+                template[k++] = value
+                templateSum += value
+                templateSq += value * value
+            }
+            val templateVariance = templateSq - templateSum * templateSum / sampleCount
+            if (templateVariance < 900.0) continue
+            val templateMean = templateSum / sampleCount
+            var bestScore = -1.0
+            var bestX = -1
+            var bestY = -1
+
+            fun scoreAt(x: Int, y: Int): Double {
+                var sum = 0.0
+                var sumSq = 0.0
+                var dot = 0.0
+                var index = 0
+                for (dy in offsets) for (dx in offsets) {
+                    val value = currentGray[(y + dy) * nw + x + dx].toInt() and 0xff
+                    sum += value
+                    sumSq += value * value
+                    dot += value * template[index++]
+                }
+                val variance = sumSq - sum * sum / sampleCount
+                if (variance < 900.0) return -1.0
+                val covariance = dot - sum * templateMean
+                return covariance / sqrt(templateVariance * variance)
+            }
+
+            var y = 22
+            while (y < nh - 22) {
+                var x = 22
+                while (x < nw - 22) {
+                    val score = scoreAt(x, y)
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestX = x
+                        bestY = y
+                    }
+                    x += searchStep
+                }
+                y += searchStep
+            }
+            if (bestX >= 0 && bestScore >= 0.58) {
+                val coarseX = bestX
+                val coarseY = bestY
+                for (yy in (coarseY - searchStep).coerceAtLeast(22)..(coarseY + searchStep).coerceAtMost(nh - 23)) {
+                    for (xx in (coarseX - searchStep).coerceAtLeast(22)..(coarseX + searchStep).coerceAtMost(nw - 23)) {
+                        val score = scoreAt(xx, yy)
+                        if (score > bestScore) {
+                            bestScore = score
+                            bestX = xx
+                            bestY = yy
+                        }
+                    }
+                }
+            }
+            if (bestX >= 0 && bestScore >= 0.62) {
+                positions[pin.id] = (bestX.toFloat() / nw) to (bestY.toFloat() / nh)
+                scores[pin.id] = bestScore.toFloat()
+            }
+        }
+        base.recycle()
+        current.recycle()
+        return positions to scores
     }
 
     private fun showCropAndRecognizeDialog(path: String, onText: (String) -> Unit) {
