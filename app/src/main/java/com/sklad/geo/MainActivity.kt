@@ -1281,13 +1281,69 @@ class PhotoCompareView(context: Context, private val oldBitmap: Bitmap, private 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val rect = RectF()
     private var differenceBitmap: Bitmap? = null
+    private var alignedNewBitmap: Bitmap? = null
+
+    private fun getAlignedNewBitmap(): Bitmap {
+        alignedNewBitmap?.let { return it }
+        val w = 800
+        val h = (w * oldBitmap.height.toFloat() / oldBitmap.width).toInt().coerceIn(300, 1200)
+        val baseSmall = Bitmap.createScaledBitmap(oldBitmap, 160, 120, true)
+        val newSmall = Bitmap.createScaledBitmap(newBitmap, 160, 120, true)
+        val basePixels = IntArray(160 * 120)
+        val newPixels = IntArray(160 * 120)
+        baseSmall.getPixels(basePixels, 0, 160, 0, 0, 160, 120)
+        newSmall.getPixels(newPixels, 0, 160, 0, 0, 160, 120)
+        var bestDx = 0
+        var bestDy = 0
+        var bestError = Double.MAX_VALUE
+        // Estimate small camera shifts from the warehouse background before highlighting moved stock.
+        for (dy in -12..12) for (dx in -12..12) {
+            var error = 0.0
+            var samples = 0
+            for (y in 14..106 step 3) {
+                val yy = y + dy
+                if (yy !in 0..119) continue
+                for (x in 14..146 step 3) {
+                    val xx = x + dx
+                    if (xx !in 0..159) continue
+                    val a = basePixels[y * 160 + x]
+                    val b = newPixels[yy * 160 + xx]
+                    val ga = (Color.red(a) * 30 + Color.green(a) * 59 + Color.blue(a) * 11) / 100
+                    val gb = (Color.red(b) * 30 + Color.green(b) * 59 + Color.blue(b) * 11) / 100
+                    error += kotlin.math.abs(ga - gb)
+                    samples++
+                }
+            }
+            if (samples > 0 && error / samples < bestError) {
+                bestError = error / samples
+                bestDx = dx
+                bestDy = dy
+            }
+        }
+        if (baseSmall !== oldBitmap) baseSmall.recycle()
+        if (newSmall !== newBitmap) newSmall.recycle()
+
+        val scaledNew = Bitmap.createScaledBitmap(newBitmap, w, h, true)
+        val aligned = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(aligned)
+        canvas.drawColor(Color.BLACK)
+        canvas.drawBitmap(
+            scaledNew,
+            -bestDx * (w / 160f),
+            -bestDy * (h / 120f),
+            paint
+        )
+        if (scaledNew !== newBitmap) scaledNew.recycle()
+        alignedNewBitmap = aligned
+        return aligned
+    }
 
     private fun getDifferenceBitmap(): Bitmap {
         differenceBitmap?.let { return it }
         val w = 800
         val h = (w * oldBitmap.height.toFloat() / oldBitmap.width).toInt().coerceIn(300, 1200)
         val first = Bitmap.createScaledBitmap(oldBitmap, w, h, true)
-        val second = Bitmap.createScaledBitmap(newBitmap, w, h, true)
+        val second = getAlignedNewBitmap()
         val a = IntArray(w * h)
         val b = IntArray(w * h)
         first.getPixels(a, 0, w, 0, 0, w, h)
@@ -1303,7 +1359,6 @@ class PhotoCompareView(context: Context, private val oldBitmap: Bitmap, private 
             diff[i] = Color.rgb(intensity, intensity / 10, 0)
         }
         if (first !== oldBitmap) first.recycle()
-        if (second !== newBitmap) second.recycle()
         return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also {
             it.setPixels(diff, 0, w, 0, 0, w, h)
             differenceBitmap = it
@@ -1324,7 +1379,7 @@ class PhotoCompareView(context: Context, private val oldBitmap: Bitmap, private 
             paint.alpha = 255
             canvas.drawBitmap(oldBitmap, null, rect, paint)
             paint.alpha = (newPhotoAlpha * 255).toInt()
-            canvas.drawBitmap(newBitmap, null, rect, paint)
+            canvas.drawBitmap(getAlignedNewBitmap(), null, rect, paint)
             paint.alpha = 255
         }
     }
