@@ -133,7 +133,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (uri != null) exportBackup(uri)
     }
     private val importBackupLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) importBackup(uri)
+        if (uri != null) {
+            AlertDialog.Builder(this)
+                .setTitle("Заменить текущие данные?")
+                .setMessage("Импорт заменит сохранённые площадки, фотографии, метки и талоны данными из архива. Перед продолжением убедитесь, что текущие данные сохранены в резервный ZIP.")
+                .setPositiveButton("Импортировать") { _, _ -> importBackup(uri) }
+                .setNegativeButton("Отмена", null)
+                .show()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -867,7 +874,15 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     }
                 } ?: throw IllegalStateException("Не удалось записать архив")
                 runOnUiThread {
-                    Toast.makeText(this, "Архив готов. Передайте ZIP на второе устройство и выберите «Импорт площадок».", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "Архив готов. Выберите Bluetooth или Quick Share, чтобы отправить его.", Toast.LENGTH_LONG).show()
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "application/zip"
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    try {
+                        startActivity(Intent.createChooser(shareIntent, "Передать архив Склад Гепард"))
+                    } catch (_: Exception) { }
                 }
             } catch (e: Exception) {
                 runOnUiThread { Toast.makeText(this, "Экспорт не выполнен: ${e.message}", Toast.LENGTH_LONG).show() }
