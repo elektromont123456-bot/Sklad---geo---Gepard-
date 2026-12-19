@@ -28,9 +28,9 @@ import kotlin.math.min
 data class PhotoPin(
     val id: String,
     val yard: Int,
-    val side: Int, // 0..3 -> Сторона 1..4
-    val nx: Float,   // 0f..1f относительно фото
-    val ny: Float,   // 0f..1f относительно фото
+    val side: Int,
+    val nx: Float,
+    val ny: Float,
     var client: String,
     var itemType: String,
     var talonPath: String = ""
@@ -45,12 +45,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var tts: TextToSpeech
     private var ttsReady = false
 
-    private var activeYard = 1      // 1..4
-    private var activeSide = 0      // 0..3
+    private var activeYard = 1
+    private var activeSide = 0
     private var placePinMode = false
     private var selectedPinId: String? = null
 
-    // [yard][side] -> путь к общему фото площадки с этой стороны
     private val sidePhotos = Array(5) { MutableList(4) { "" } }
     private val pins = mutableListOf<PhotoPin>()
 
@@ -135,7 +134,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         root.addView(statusText)
 
-        // Выбор площадки (1..4)
         val yardRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         for (y in 1..4) {
             val btn = Button(this).apply {
@@ -156,7 +154,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         root.addView(yardRow)
 
-        // Выбор стороны / ракурса (4 общих фото на площадку)
         val sideRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -183,7 +180,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         root.addView(sideRow)
 
-        // Кнопки съёмки общего фото, режима меток и озвучки
         val actionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -236,7 +232,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         actionRow.addView(speakBtn)
         root.addView(actionRow)
 
-        // Интерактивное общее фото с метками
         photoPinView = PhotoPinView(
             context = this,
             onPhotoTapForNewPin = { nx, ny -> showCreatePinDialog(nx, ny) },
@@ -250,7 +245,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         root.addView(photoPinView)
 
-        // Список меток текущего ракурса снизу
         val scroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 0.85f).apply {
                 topMargin = 8
@@ -697,3 +691,29 @@ class PhotoPinView(
             canvas.drawText(label, tx, ty, tagTextPaint)
         }
     }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.action != MotionEvent.ACTION_UP || bitmap == null || imageRect.isEmpty()) return true
+
+        val hit = pins.firstOrNull { pin ->
+            val px = imageRect.left + pin.nx * imageRect.width()
+            val py = imageRect.top + pin.ny * imageRect.height()
+            hypot(event.x - px, event.y - py) <= 48f
+        }
+        if (hit != null) {
+            onPinClick(hit)
+            performClick()
+            return true
+        }
+
+        if (placingMode && imageRect.contains(event.x, event.y)) {
+            val nx = ((event.x - imageRect.left) / imageRect.width()).coerceIn(0f, 1f)
+            val ny = ((event.y - imageRect.top) / imageRect.height()).coerceIn(0f, 1f)
+            onPhotoTapForNewPin(nx, ny)
+            performClick()
+        }
+        return true
+    }
+
+    override fun performClick(): Boolean = super.performClick()
+}
