@@ -20,6 +20,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.FileProvider
+import androidx.exifinterface.media.ExifInterface
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -31,6 +32,35 @@ import com.googlecode.tesseract.android.TessBaseAPI
 import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.sqrt
+
+private fun decodeOrientedScaled(path: String, maxDim: Int): Bitmap? {
+    if (path.isEmpty() || !File(path).exists()) return null
+    val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, options)
+    if (options.outWidth <= 0 || options.outHeight <= 0) return null
+    var sample = 1
+    while (options.outWidth / sample > maxDim || options.outHeight / sample > maxDim) sample *= 2
+    val decoded = BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
+    return try {
+        val orientation = ExifInterface(path).getAttributeInt(
+            ExifInterface.TAG_ORIENTATION,
+            ExifInterface.ORIENTATION_NORMAL
+        )
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+        }
+        if (matrix.isIdentity) decoded else Bitmap.createBitmap(
+            decoded, 0, 0, decoded.width, decoded.height, matrix, true
+        ).also { if (it !== decoded) decoded.recycle() }
+    } catch (_: Exception) {
+        decoded
+    }
+}
 
 data class PhotoPin(
     val id: String,
@@ -695,16 +725,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun decodeScaled(path: String, maxDim: Int): Bitmap? {
-        if (path.isEmpty() || !File(path).exists()) return null
-        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(path, opts)
-        var sample = 1
-        while (opts.outWidth / sample > maxDim || opts.outHeight / sample > maxDim) {
-            sample *= 2
-        }
-        return BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
-    }
+    private fun decodeScaled(path: String, maxDim: Int): Bitmap? =
+        decodeOrientedScaled(path, maxDim)
 
     private fun saveState() {
         val photosJson = JSONObject()
@@ -1002,7 +1024,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun showCropAndRecognizeDialog(path: String, onText: (String) -> Unit) {
-        val source = BitmapFactory.decodeFile(path)
+        val source = decodeScaled(path, 3000)
         if (source == null) {
             Toast.makeText(this, "Не удалось открыть фото талона", Toast.LENGTH_SHORT).show()
             return
