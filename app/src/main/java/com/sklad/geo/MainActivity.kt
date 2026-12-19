@@ -1027,7 +1027,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                                 bestScore = score
                                 bestX = xx
                                 bestY = yy
-                                bestScale = scale
                             }
                         }
                     }
