@@ -1117,15 +1117,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     .toInt().coerceAtMost(3600)
                 val enlarged = Bitmap.createScaledBitmap(bitmap, targetWidth, targetHeight, true)
                 gray = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
-                val pixels = IntArray(targetWidth * targetHeight)
-                enlarged.getPixels(pixels, 0, targetWidth, 0, 0, targetWidth, targetHeight)
                 val histogram = IntArray(256)
-                val luminance = IntArray(pixels.size)
-                for (i in pixels.indices) {
-                    val p = pixels[i]
-                    val value = (0.299 * Color.red(p) + 0.587 * Color.green(p) + 0.114 * Color.blue(p)).toInt()
-                    luminance[i] = value
-                    histogram[value]++
+                val row = IntArray(targetWidth)
+                for (y in 0 until targetHeight) {
+                    enlarged.getPixels(row, 0, targetWidth, 0, y, targetWidth, 1)
+                    for (pixel in row) {
+                        val value = (0.299 * Color.red(pixel) + 0.587 * Color.green(pixel) + 0.114 * Color.blue(pixel)).toInt()
+                        histogram[value]++
+                    }
                 }
                 var sum = 0.0
                 for (i in 0..255) sum += i * histogram[i]
@@ -1136,7 +1135,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 for (i in 0..255) {
                     weightBackground += histogram[i]
                     if (weightBackground == 0) continue
-                    val weightForeground = luminance.size - weightBackground
+                    val weightForeground = targetWidth * targetHeight - weightBackground
                     if (weightForeground == 0) break
                     sumBackground += i * histogram[i]
                     val meanBackground = sumBackground / weightBackground
@@ -1148,17 +1147,22 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         threshold = i
                     }
                 }
-                val binaryPixels = IntArray(pixels.size)
-                val grayPixels = IntArray(pixels.size)
-                for (i in pixels.indices) {
-                    val value = luminance[i]
-                    grayPixels[i] = Color.rgb(value, value, value)
-                    binaryPixels[i] = if (value < threshold) Color.BLACK else Color.WHITE
-                }
-                gray!!.setPixels(grayPixels, 0, targetWidth, 0, 0, targetWidth, targetHeight)
+                gray = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
                 binary = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
-                binary!!.setPixels(binaryPixels, 0, targetWidth, 0, 0, targetWidth, targetHeight)
-                if (enlarged !== bitmap && enlarged !== gray && enlarged !== binary) enlarged.recycle()
+                val grayRow = IntArray(targetWidth)
+                val binaryRow = IntArray(targetWidth)
+                for (y in 0 until targetHeight) {
+                    enlarged.getPixels(row, 0, targetWidth, 0, y, targetWidth, 1)
+                    for (x in 0 until targetWidth) {
+                        val pixel = row[x]
+                        val value = (0.299 * Color.red(pixel) + 0.587 * Color.green(pixel) + 0.114 * Color.blue(pixel)).toInt()
+                        grayRow[x] = Color.rgb(value, value, value)
+                        binaryRow[x] = if (value < threshold) Color.BLACK else Color.WHITE
+                    }
+                    gray!!.setPixels(grayRow, 0, targetWidth, 0, y, targetWidth, 1)
+                    binary!!.setPixels(binaryRow, 0, targetWidth, 0, y, targetWidth, 1)
+                }
+                if (enlarged !== bitmap) enlarged.recycle()
 
                 val tessApi = TessBaseAPI()
                 api = tessApi
