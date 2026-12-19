@@ -24,6 +24,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.*
+import java.net.URL
+import java.io.FileOutputStream
+import java.util.concurrent.Executors
+import com.googlecode.tesseract.android.TessBaseAPI
 import kotlin.math.hypot
 import kotlin.math.min
 
@@ -35,11 +39,14 @@ data class PhotoPin(
     val ny: Float,
     var client: String,
     var itemType: String,
-    var talonPath: String = ""
+    var talonPath: String = "",
+    var talonText: String = ""
 )
 
+data class PhotoComparison(val path: String, val timestamp: Long)
+
 private enum class CaptureTarget {
-    NONE, YARD_SIDE, TALON_NEW, TALON_EXISTING
+    NONE, YARD_SIDE, TALON_NEW, TALON_EXISTING, COMPARISON
 }
 
 class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
@@ -54,6 +61,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private val sidePhotos = Array(5) { MutableList(4) { "" } }
     private val pins = mutableListOf<PhotoPin>()
+    private val comparisonPhotos = Array(5) { Array(4) { mutableListOf<PhotoComparison>() } }
+    private val ocrExecutor = Executors.newSingleThreadExecutor()
 
     private var captureTarget = CaptureTarget.NONE
     private var pendingPhotoPath = ""
@@ -186,6 +195,22 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
         }
 
+        val compareBtn = Button(this).apply {
+            text = "⇄ Сравнить"
+            textSize = 11f
+            setBackgroundColor(Color.parseColor("#7C3AED"))
+            setTextColor(Color.WHITE)
+            setOnClickListener {
+                val baseline = sidePhotos[activeYard][activeSide]
+                if (baseline.isEmpty()) Toast.makeText(this@MainActivity, "Сначала сделайте основное фото стороны", Toast.LENGTH_SHORT).show()
+                else {
+                    val history = comparisonPhotos[activeYard][activeSide]
+                    if (history.isEmpty()) launchCamera(CaptureTarget.COMPARISON, "compare_${activeYard}_${activeSide + 1}")
+                    else showComparisonDialog(baseline, history.last())
+                }
+            }
+        }
+
         val speakBtn = Button(this).apply {
             text = "🔊 Голос"
             textSize = 12f
@@ -196,6 +221,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         actionRow.addView(shootSideBtn)
         actionRow.addView(placeModeBtn)
+        actionRow.addView(compareBtn)
         actionRow.addView(speakBtn)
         root.addView(actionRow)
 
@@ -327,6 +353,12 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             CaptureTarget.TALON_NEW -> {
                 onNewTalonCaptured?.invoke(path)
                 onNewTalonCaptured = null
+            }
+            CaptureTarget.COMPARISON -> {
+                comparisonPhotos[activeYard][activeSide].add(PhotoComparison(path, System.currentTimeMillis()))
+                saveState()
+                refreshUI()
+                showComparisonDialog(sidePhotos[activeYard][activeSide], comparisonPhotos[activeYard][activeSide].last())
             }
             CaptureTarget.TALON_EXISTING -> {
                 val pin = pins.firstOrNull { it.id == pendingTalonPinId }
@@ -592,6 +624,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 put("client", p.client)
                 put("itemType", p.itemType)
                 put("talonPath", p.talonPath)
+                put("talonText", p.talonText)
             })
         }
 
@@ -599,7 +632,116 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             .edit()
             .putString("side_photos", photosJson.toString())
             .putString("pins", pinsArr.toString())
+            .putString("comparison_photos", buildComparisonJson().toString())
             .apply()
+    }
+
+
+    private fun buildComparisonJson(): JSONObject {
+        val root = JSONObject()
+        for (y in 1..4) for (s in 0..3) {
+            val arr = JSONArray()
+            comparisonPhotos[y][s].forEach { item ->
+                arr.put(JSONObject().put("path", item.path).put("timestamp", item.timestamp))
+            }
+            root.put("${y}_${s}", arr)
+        }
+        return root
+    }
+
+    private fun showComparisonDialog(baselinePath: String, comparison: PhotoComparison) {
+        val oldBitmap = decodeScaled(baselinePath, 1800)
+        val newBitmap = decodeScaled(comparison.path, 1800)
+        if (oldBitmap == null || newBitmap == null) {
+            Toast.makeText(this, "Не удалось открыть фотографии", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(18, 10, 18, 10) }
+        box.addView(TextView(this).apply {
+            text = "Основное и новое фото наложены друг на друга. Ползунок меняет прозрачность. Снимайте с того же места и под тем же углом."
+            textSize = 13f
+        })
+        val compareView = PhotoCompareView(this, oldBitmap, newBitmap).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 360)
+        }
+        box.addView(compareView)
+        box.addView(SeekBar(this).apply {
+            max = 100
+            progress = 50
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    compareView.newPhotoAlpha = progress / 100f
+                    compareView.invalidate()
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+            })
+        })
+        box.addView(TextView(this).apply {
+            text = "Новое фото: " + java.text.SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()).format(Date(comparison.timestamp))
+            textSize = 12f
+        })
+        AlertDialog.Builder(this).setTitle("Сравнение фотографий").setView(box)
+            .setPositiveButton("Готово", null)
+            .setNeutralButton("Ещё одно фото") { _, _ ->
+                launchCamera(CaptureTarget.COMPARISON, "compare_${activeYard}_${activeSide + 1}")
+            }.show()
+    }
+
+    private fun showCropAndRecognizeDialog(path: String, onText: (String) -> Unit) {
+        val source = BitmapFactory.decodeFile(path)
+        if (source == null) {
+            Toast.makeText(this, "Не удалось открыть фото талона", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(12, 8, 12, 8) }
+        content.addView(TextView(this).apply {
+            text = "Обведите рамкой только область с печатным текстом, затем нажмите «Распознать»."
+            textSize = 13f
+        })
+        val cropView = CropSelectionView(this, source).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 340)
+        }
+        content.addView(cropView)
+        AlertDialog.Builder(this).setTitle("Выбор текста талона").setView(content)
+            .setPositiveButton("Распознать") { _, _ ->
+                val cropped = cropView.getCroppedBitmap()
+                if (cropped == null) Toast.makeText(this, "Сначала выделите область текста", Toast.LENGTH_SHORT).show()
+                else recognizeTicketText(cropped, onText)
+            }
+            .setNegativeButton("Пропустить", null)
+            .show()
+    }
+
+    private fun recognizeTicketText(bitmap: Bitmap, onText: (String) -> Unit) {
+        Toast.makeText(this, "Загружаются языковые модели для русского и украинского…", Toast.LENGTH_LONG).show()
+        ocrExecutor.execute {
+            try {
+                val dataDir = File(filesDir, "tesseract").apply { mkdirs() }
+                val tessdata = File(dataDir, "tessdata").apply { mkdirs() }
+                for (lang in listOf("rus", "ukr")) {
+                    val model = File(tessdata, "$lang.traineddata")
+                    if (!model.exists() || model.length() < 100_000L) {
+                        URL("https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/$lang.traineddata").openStream().use { input ->
+                            FileOutputStream(model).use { output -> input.copyTo(output) }
+                        }
+                    }
+                }
+                val api = TessBaseAPI()
+                if (!api.init(dataDir.absolutePath, "rus+ukr")) throw IllegalStateException("Не удалось запустить OCR")
+                api.setImage(bitmap)
+                val result = api.utF8Text.orEmpty().trim()
+                api.end()
+                runOnUiThread {
+                    if (result.isBlank()) Toast.makeText(this, "Текст не распознан. Попробуйте сделать более чёткое фото.", Toast.LENGTH_LONG).show()
+                    else onText(result)
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this, "Ошибка OCR: " + (e.localizedMessage ?: "проверьте интернет для загрузки языковых моделей"), Toast.LENGTH_LONG).show()
+                }
+            }
+        }
     }
 
     private fun loadState() {
@@ -611,6 +753,22 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     val arr = obj.optJSONArray(y.toString()) ?: continue
                     for (s in 0..3) {
                         sidePhotos[y][s] = arr.optString(s, "")
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+
+        prefs.getString("comparison_photos", null)?.let { raw ->
+            try {
+                val root = JSONObject(raw)
+                for (y in 1..4) for (s in 0..3) {
+                    val arr = root.optJSONArray("${y}_${s}") ?: continue
+                    for (i in 0 until arr.length()) {
+                        val item = arr.getJSONObject(i)
+                        val path = item.optString("path", "")
+                        if (path.isNotEmpty() && File(path).exists()) comparisonPhotos[y][s].add(
+                            PhotoComparison(path, item.optLong("timestamp", 0L))
+                        )
                     }
                 }
             } catch (_: Exception) {}
@@ -630,7 +788,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                             ny = o.optDouble("ny", 0.5).toFloat(),
                             client = o.optString("client", ""),
                             itemType = o.optString("itemType", ""),
-                            talonPath = o.optString("talonPath", "")
+                            talonPath = o.optString("talonPath", ""),
+                            talonText = o.optString("talonText", "")
                         )
                     )
                 }
@@ -651,11 +810,97 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     override fun onDestroy() {
+        ocrExecutor.shutdown()
         if (::tts.isInitialized) {
             tts.stop()
             tts.shutdown()
         }
         super.onDestroy()
+    }
+}
+
+
+class PhotoCompareView(context: Context, private val oldBitmap: Bitmap, private val newBitmap: Bitmap) : View(context) {
+    var newPhotoAlpha: Float = 0.5f
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val rect = RectF()
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        canvas.drawColor(Color.BLACK)
+        val scale = min(width / oldBitmap.width.toFloat(), height / oldBitmap.height.toFloat())
+        val w = oldBitmap.width * scale
+        val h = oldBitmap.height * scale
+        rect.set((width - w) / 2f, (height - h) / 2f, (width + w) / 2f, (height + h) / 2f)
+        paint.alpha = 255
+        canvas.drawBitmap(oldBitmap, null, rect, paint)
+        paint.alpha = (newPhotoAlpha * 255).toInt()
+        canvas.drawBitmap(newBitmap, null, rect, paint)
+        paint.alpha = 255
+    }
+}
+
+class CropSelectionView(context: Context, private val source: Bitmap) : View(context) {
+    private val imageRect = RectF()
+    private val selection = RectF()
+    private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val shadePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x66000000 }
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.YELLOW; style = Paint.Style.STROKE; strokeWidth = 4f }
+    private var startX = 0f
+    private var startY = 0f
+    private var dragging = false
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        canvas.drawColor(Color.BLACK)
+        val scale = min(width / source.width.toFloat(), height / source.height.toFloat())
+        val w = source.width * scale
+        val h = source.height * scale
+        imageRect.set((width - w) / 2f, (height - h) / 2f, (width + w) / 2f, (height + h) / 2f)
+        canvas.drawBitmap(source, null, imageRect, bitmapPaint)
+        if (!selection.isEmpty) {
+            canvas.drawRect(imageRect.left, imageRect.top, imageRect.right, selection.top, shadePaint)
+            canvas.drawRect(imageRect.left, selection.bottom, imageRect.right, imageRect.bottom, shadePaint)
+            canvas.drawRect(imageRect.left, selection.top, selection.left, selection.bottom, shadePaint)
+            canvas.drawRect(selection.right, selection.top, imageRect.right, selection.bottom, shadePaint)
+            canvas.drawRect(selection, borderPaint)
+        }
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.action) {
+            MotionEvent.ACTION_DOWN -> {
+                startX = event.x.coerceIn(imageRect.left, imageRect.right)
+                startY = event.y.coerceIn(imageRect.top, imageRect.bottom)
+                selection.set(startX, startY, startX, startY)
+                dragging = true
+                invalidate()
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> if (dragging) {
+                selection.set(min(startX, event.x), min(startY, event.y), maxOf(startX, event.x), maxOf(startY, event.y))
+                selection.intersect(imageRect)
+                invalidate()
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                dragging = false
+                selection.intersect(imageRect)
+                invalidate()
+                return true
+            }
+        }
+        return true
+    }
+
+    fun getCroppedBitmap(): Bitmap? {
+        if (selection.width() < 20f || selection.height() < 20f || imageRect.isEmpty) return null
+        val sx = source.width / imageRect.width()
+        val sy = source.height / imageRect.height()
+        val left = ((selection.left - imageRect.left) * sx).toInt().coerceIn(0, source.width - 1)
+        val top = ((selection.top - imageRect.top) * sy).toInt().coerceIn(0, source.height - 1)
+        val right = ((selection.right - imageRect.left) * sx).toInt().coerceIn(left + 1, source.width)
+        val bottom = ((selection.bottom - imageRect.top) * sy).toInt().coerceIn(top + 1, source.height)
+        return Bitmap.createBitmap(source, left, top, right - left, bottom - top)
     }
 }
 
