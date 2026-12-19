@@ -932,9 +932,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun recognizeTicketText(bitmap: Bitmap, onText: (String) -> Unit) {
-        Toast.makeText(this, "Подготавливаю OCR: русский, украинский и английский…", Toast.LENGTH_LONG).show()
+        Toast.makeText(this, "Распознаю талон: русский, украинский, английский…", Toast.LENGTH_LONG).show()
         ocrExecutor.execute {
             var api: TessBaseAPI? = null
+            var binary: Bitmap? = null
+            var gray: Bitmap? = null
             try {
                 val dataDir = File(filesDir, "tesseract").apply { mkdirs() }
                 val tessdata = File(dataDir, "tessdata").apply { mkdirs() }
@@ -945,12 +947,12 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         val connection = URL("https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/$lang.traineddata")
                             .openConnection() as java.net.HttpURLConnection
                         try {
-                            connection.connectTimeout = 20000
-                            connection.readTimeout = 60000
+                            connection.connectTimeout = 30000
+                            connection.readTimeout = 90000
                             connection.instanceFollowRedirects = true
                             connection.setRequestProperty("User-Agent", "SkladGepard-Android")
                             if (connection.responseCode != 200) {
-                                throw IllegalStateException("Не удалось загрузить языковой файл $lang (HTTP ${connection.responseCode})")
+                                throw IllegalStateException("Не удалось загрузить модель $lang (HTTP ${connection.responseCode})")
                             }
                             connection.inputStream.use { input ->
                                 FileOutputStream(temp).use { output -> input.copyTo(output) }
@@ -960,7 +962,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         }
                         if (temp.length() < 500_000L) {
                             temp.delete()
-                            throw IllegalStateException("Файл языка $lang загружен не полностью")
+                            throw IllegalStateException("Модель $lang загружена не полностью")
                         }
                         if (model.exists()) model.delete()
                         if (!temp.renameTo(model)) {
@@ -969,26 +971,96 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         }
                     }
                 }
+
+                val scale = maxOf(1f, 1800f / bitmap.width).coerceAtMost(2.5f)
+                val targetWidth = (bitmap.width * scale).toInt().coerceAtMost(2600)
+                val targetHeight = (bitmap.height * (targetWidth.toFloat() / bitmap.width))
+                    .toInt().coerceAtMost(3600)
+                val enlarged = Bitmap.createScaledBitmap(bitmap, targetWidth, targetHeight, true)
+                gray = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
+                val pixels = IntArray(targetWidth * targetHeight)
+                enlarged.getPixels(pixels, 0, targetWidth, 0, 0, targetWidth, targetHeight)
+                val histogram = IntArray(256)
+                val luminance = IntArray(pixels.size)
+                for (i in pixels.indices) {
+                    val p = pixels[i]
+                    val value = (0.299 * Color.red(p) + 0.587 * Color.green(p) + 0.114 * Color.blue(p)).toInt()
+                    luminance[i] = value
+                    histogram[value]++
+                }
+                var total = luminance.size.toDouble()
+                var sum = 0.0
+                for (i in 0..255) sum += i * histogram[i]
+                var sumBackground = 0.0
+                var weightBackground = 0
+                var bestVariance = -1.0
+                var threshold = 150
+                for (i in 0..255) {
+                    weightBackground += histogram[i]
+                    if (weightBackground == 0) continue
+                    val weightForeground = luminance.size - weightBackground
+                    if (weightForeground == 0) break
+                    sumBackground += i * histogram[i]
+                    val meanBackground = sumBackground / weightBackground
+                    val meanForeground = (sum - sumBackground) / weightForeground
+                    val variance = weightBackground.toDouble() * weightForeground *
+                        (meanBackground - meanForeground) * (meanBackground - meanForeground)
+                    if (variance > bestVariance) {
+                        bestVariance = variance
+                        threshold = i
+                    }
+                }
+                val binaryPixels = IntArray(pixels.size)
+                val grayPixels = IntArray(pixels.size)
+                for (i in pixels.indices) {
+                    val value = luminance[i]
+                    grayPixels[i] = Color.rgb(value, value, value)
+                    binaryPixels[i] = if (value < threshold) Color.BLACK else Color.WHITE
+                }
+                gray!!.setPixels(grayPixels, 0, targetWidth, 0, 0, targetWidth, targetHeight)
+                binary = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
+                binary!!.setPixels(binaryPixels, 0, targetWidth, 0, 0, targetWidth, targetHeight)
+                if (enlarged !== bitmap && enlarged !== gray && enlarged !== binary) enlarged.recycle()
+
                 val tessApi = TessBaseAPI()
                 api = tessApi
                 if (!tessApi.init(dataDir.absolutePath, "rus+ukr+eng")) {
-                    throw IllegalStateException("Tesseract не запустился. Проверьте языковые файлы.")
+                    throw IllegalStateException("Tesseract не запустился. Проверьте загрузку языковых моделей.")
                 }
-                tessApi.setImage(bitmap)
-                val result = tessApi.getUTF8Text().orEmpty().trim()
+                tessApi.setVariable("user_defined_dpi", "300")
+                tessApi.setVariable("preserve_interword_spaces", "1")
+                tessApi.setPageSegMode(6)
+                tessApi.setImage(binary)
+                var result = tessApi.getUTF8Text().orEmpty().trim()
+
+                if (result.length < 3) {
+                    tessApi.setPageSegMode(11)
+                    tessApi.setImage(gray)
+                    result = tessApi.getUTF8Text().orEmpty().trim()
+                }
+                if (result.length < 3) {
+                    tessApi.setPageSegMode(6)
+                    tessApi.setImage(bitmap)
+                    result = tessApi.getUTF8Text().orEmpty().trim()
+                }
+
                 runOnUiThread {
                     if (result.isBlank()) {
-                        Toast.makeText(this, "Текст не распознан. Выделите область крупнее и сделайте резкое фото без бликов.", Toast.LENGTH_LONG).show()
+                        Toast.makeText(this, "Текст не найден. Поднесите камеру ближе, уберите блики и выделите только текст.", Toast.LENGTH_LONG).show()
                     } else {
                         onText(result)
+                        Toast.makeText(this, "Текст распознан. Проверьте его перед сохранением.", Toast.LENGTH_SHORT).show()
                     }
                 }
             } catch (e: Exception) {
                 runOnUiThread {
-                    Toast.makeText(this, "Ошибка OCR: ${e.message ?: e.javaClass.simpleName}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "Ошибка распознавания: ${e.message ?: e.javaClass.simpleName}", Toast.LENGTH_LONG).show()
                 }
             } finally {
                 try { api?.recycle() } catch (_: Exception) {}
+                try { binary?.recycle() } catch (_: Exception) {}
+                try { gray?.recycle() } catch (_: Exception) {}
+                if (!bitmap.isRecycled) bitmap.recycle()
             }
         }
     }
