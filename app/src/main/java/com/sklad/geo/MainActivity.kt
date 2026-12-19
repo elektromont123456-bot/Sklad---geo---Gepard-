@@ -945,12 +945,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         }
                     }
                 }
-                api = TessBaseAPI()
-                if (!api.init(dataDir.absolutePath, "rus+ukr+eng")) {
+                val tessApi = TessBaseAPI()
+                api = tessApi
+                if (!tessApi.init(dataDir.absolutePath, "rus+ukr+eng")) {
                     throw IllegalStateException("Tesseract не запустился. Проверьте языковые файлы.")
                 }
-                api.setImage(bitmap)
-                val result = api.getUTF8Text().orEmpty().trim()
+                tessApi.setImage(bitmap)
+                val result = tessApi.getUTF8Text().orEmpty().trim()
                 runOnUiThread {
                     if (result.isBlank()) {
                         Toast.makeText(this, "Текст не распознан. Выделите область крупнее и сделайте резкое фото без бликов.", Toast.LENGTH_LONG).show()
