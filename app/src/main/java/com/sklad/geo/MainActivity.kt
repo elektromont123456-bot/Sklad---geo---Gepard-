@@ -30,6 +30,7 @@ import java.util.concurrent.Executors
 import com.googlecode.tesseract.android.TessBaseAPI
 import kotlin.math.hypot
 import kotlin.math.min
+import kotlin.math.sqrt
 
 data class PhotoPin(
     val id: String,
