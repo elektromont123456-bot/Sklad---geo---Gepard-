@@ -1056,6 +1056,43 @@ class PhotoCompareView(context: Context, private val oldBitmap: Bitmap, private 
     }
 }
 
+class PhotoComparisonPinView(
+    context: Context,
+    private val photo: Bitmap,
+    private val pins: List<PhotoPin>,
+    private val positions: Map<String, Pair<Float, Float>>
+) : View(context) {
+    private val imageRect = RectF()
+    private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val markerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(220, 38, 38); style = Paint.Style.FILL }
+    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 4f }
+    private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 23f; typeface = Typeface.DEFAULT_BOLD }
+    private val labelBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xCC111827.toInt() }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        canvas.drawColor(Color.BLACK)
+        val scale = min(width / photo.width.toFloat(), height / photo.height.toFloat())
+        val w = photo.width * scale
+        val h = photo.height * scale
+        imageRect.set((width - w) / 2f, (height - h) / 2f, (width + w) / 2f, (height + h) / 2f)
+        canvas.drawBitmap(photo, null, imageRect, bitmapPaint)
+        pins.forEachIndexed { index, pin ->
+            val point = positions[pin.id] ?: return@forEachIndexed
+            val x = imageRect.left + point.first * imageRect.width()
+            val y = imageRect.top + point.second * imageRect.height()
+            canvas.drawCircle(x, y, 22f, markerPaint)
+            canvas.drawCircle(x, y, 22f, ringPaint)
+            val label = "${index + 1}. ${pin.client.take(12)}"
+            val labelWidth = labelPaint.measureText(label)
+            val left = (x + 26f).coerceAtMost(width - labelWidth - 12f)
+            val top = y.coerceIn(32f, height - 10f)
+            canvas.drawRoundRect(left - 5f, top - 25f, left + labelWidth + 6f, top + 7f, 6f, 6f, labelBg)
+            canvas.drawText(label, left, top, labelPaint)
+        }
+    }
+}
+
 class CropSelectionView(context: Context, private val source: Bitmap) : View(context) {
     private val imageRect = RectF()
     private val selection = RectF()
