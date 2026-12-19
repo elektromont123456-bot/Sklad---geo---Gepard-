@@ -72,6 +72,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private val comparisonExecutor = Executors.newSingleThreadExecutor()
 
     private var captureTarget = CaptureTarget.NONE
+    private var captureYard = 1
+    private var captureSide = 0
     private var pendingPhotoPath = ""
     private var pendingPhotoUri: Uri? = null
     private var pendingTalonPinId: String? = null
@@ -94,6 +96,16 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        savedInstanceState?.let { state ->
+            activeYard = state.getInt("active_yard", 1).coerceIn(1, 4)
+            activeSide = state.getInt("active_side", 0).coerceIn(0, 3)
+            captureTarget = runCatching { CaptureTarget.valueOf(state.getString("capture_target", "NONE") ?: "NONE") }.getOrDefault(CaptureTarget.NONE)
+            captureYard = state.getInt("capture_yard", activeYard).coerceIn(1, 4)
+            captureSide = state.getInt("capture_side", activeSide).coerceIn(0, 3)
+            pendingPhotoPath = state.getString("pending_photo_path", "") ?: ""
+            pendingPhotoUri = state.getString("pending_photo_uri")?.let { Uri.parse(it) }
+            pendingTalonPinId = state.getString("pending_talon_pin_id")
+        }
         tts = TextToSpeech(this, this)
         loadState()
 
@@ -180,9 +192,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 rightMargin = 4
             }
             setOnClickListener {
-                val current = sidePhotos[activeYard][activeSide]
-                if (current.isEmpty()) launchCamera(CaptureTarget.YARD_SIDE, "yard_${activeYard}_side_${activeSide + 1}")
-                else launchCamera(CaptureTarget.COMPARISON, "compare_${activeYard}_${activeSide + 1}")
+                launchCamera(CaptureTarget.YARD_SIDE, "yard_${activeYard}_side_${activeSide + 1}")
             }
         }
 
@@ -262,6 +272,18 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         refreshUI()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putInt("active_yard", activeYard)
+        outState.putInt("active_side", activeSide)
+        outState.putString("capture_target", captureTarget.name)
+        outState.putInt("capture_yard", captureYard)
+        outState.putInt("capture_side", captureSide)
+        outState.putString("pending_photo_path", pendingPhotoPath)
+        outState.putString("pending_photo_uri", pendingPhotoUri?.toString())
+        outState.putString("pending_talon_pin_id", pendingTalonPinId)
+        super.onSaveInstanceState(outState)
+    }
+
     private fun ensureCameraPermission() {
         val perms = mutableListOf(Manifest.permission.CAMERA)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -286,6 +308,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val file = File(dir, "${prefix}_${System.currentTimeMillis()}.jpg")
             pendingPhotoPath = file.absolutePath
             captureTarget = target
+            captureYard = activeYard
+            captureSide = activeSide
 
             val uri: Uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
             pendingPhotoUri = uri
@@ -348,26 +372,26 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         when (target) {
             CaptureTarget.YARD_SIDE -> {
-                val oldPath = sidePhotos[activeYard][activeSide]
+                val yard = captureYard
+                val side = captureSide
+                val oldPath = sidePhotos[yard][side]
+                sidePhotos[yard][side] = path
                 if (oldPath.isNotEmpty() && oldPath != path) File(oldPath).delete()
-                sidePhotos[activeYard][activeSide] = path
-                placePinMode = true
+                if (activeYard == yard && activeSide == side) {
+                    placePinMode = pins.none { it.yard == yard && it.side == side }
+                }
                 saveState()
                 refreshUI()
-                Toast.makeText(
-                    this,
-                    "Фото Пл.$activeYard (Сторона ${activeSide + 1}) сохранено. Нажмите на товар для метки.",
-                    Toast.LENGTH_LONG
-                ).show()
+                Toast.makeText(this, "Новое фото Пл.$yard (Сторона ${side + 1}) сохранено и показано.", Toast.LENGTH_LONG).show()
             }
             CaptureTarget.TALON_NEW -> {
                 onNewTalonCaptured?.invoke(path)
                 onNewTalonCaptured = null
             }
             CaptureTarget.COMPARISON -> {
-                val baseline = sidePhotos[activeYard][activeSide]
-                val yard = activeYard
-                val side = activeSide
+                val yard = captureYard
+                val side = captureSide
+                val baseline = sidePhotos[yard][side]
                 val sidePins = pins.filter { it.yard == yard && it.side == side }.toList()
                 Toast.makeText(this, "Ищу товары на новом фото…", Toast.LENGTH_LONG).show()
                 comparisonExecutor.execute {
