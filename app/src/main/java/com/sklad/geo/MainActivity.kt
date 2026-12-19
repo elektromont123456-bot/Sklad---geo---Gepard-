@@ -5,9 +5,14 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.*
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.os.Build
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.view.Gravity
@@ -26,145 +31,248 @@ data class CargoPoint(
     val id: String,
     val client: String,
     val itemType: String,
-    val yard: String,
+    val yard: Int, // 1, 2, 3 или 4
     val lat: Double,
     val lon: Double,
     var lastSpokenMs: Long = 0L
 )
 
-class MainActivity : AppCompatActivity(), LocationListener, TextToSpeech.OnInitListener {
+class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener, TextToSpeech.OnInitListener {
 
     private lateinit var locationManager: LocationManager
+    private lateinit var sensorManager: SensorManager
     private lateinit var tts: TextToSpeech
     private var ttsReady = false
 
     private val points = mutableListOf<CargoPoint>()
-    private var currentLocation: Location? = null
 
+    // Фильтрованные координаты (GPS + шагомер)
+    private var fusedLat = 0.0
+    private var fusedLon = 0.0
+    private var hasLocation = false
+    private var lastGpsAccuracy = 999f
+
+    // Датчики шагомера и компаса
+    private var stepSensor: Sensor? = null
+    private var rotationSensor: Sensor? = null
+    private var currentAzimuthRad = 0f
+    private var totalSteps = 0
+    private val stepLengthMeters = 0.72 // Длина шага в метрах
+
+    // Элементы интерфейса
     private lateinit var statusText: TextView
-    private lateinit var radarView: RadarView
+    private val yardMaps = mutableListOf<YardMapView>()
     private lateinit var listContainer: LinearLayout
 
-    private val speakRadiusMeters = 5.0 // Дистанция срабатывания голоса
-    private val speakCooldownMs = 30_000L // Пауза перед повтором (30 сек)
+    // Настройки озвучки
+    private val speakRadiusMeters = 1.0 // Срабатывание с 1 метра
+    private val speakCooldownMs = 15_000L // Повтор не чаще чем раз в 15 сек
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         tts = TextToSpeech(this, this)
         locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        stepSensor = sensorManager.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR)
+        rotationSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+
         loadPoints()
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(24, 32, 24, 24)
-            setBackgroundColor(Color.parseColor("#F5F7FA"))
+            setPadding(16, 24, 16, 16)
+            setBackgroundColor(Color.parseColor("#E2E8F0"))
         }
 
         val header = TextView(this).apply {
-            text = "Склад-Гео (Метки на площадках)"
-            textSize = 20f
+            text = "Склад-Гео: 4 площадки"
+            textSize = 18f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#1E293B"))
+            setTextColor(Color.parseColor("#0F172A"))
         }
         root.addView(header)
 
         statusText = TextView(this).apply {
-            text = "Ожидание GPS..."
-            textSize = 14f
-            setTextColor(Color.parseColor("#475569"))
-            setPadding(0, 8, 0, 16)
+            text = "Ожидание GPS и шагомера..."
+            textSize = 12f
+            setTextColor(Color.parseColor("#334155"))
+            setPadding(0, 4, 0, 8)
         }
         root.addView(statusText)
 
-        radarView = RadarView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 420
-            ).apply { bottomMargin = 16 }
+        // Сетка 2x2: Четыре карты площадок
+        val gridRow1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 310)
         }
-        root.addView(radarView)
+        val gridRow2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 310).apply {
+                topMargin = 8
+            }
+        }
+
+        for (i in 1..4) {
+            val mapView = YardMapView(this, i).apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                    if (i == 1 || i == 3) rightMargin = 8
+                }
+            }
+            yardMaps.add(mapView)
+            if (i <= 2) gridRow1.addView(mapView) else gridRow2.addView(mapView)
+        }
+        root.addView(gridRow1)
+        root.addView(gridRow2)
+
+        // Кнопки управления
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = 10
+                bottomMargin = 8
+            }
+        }
 
         val addBtn = Button(this).apply {
-            text = "+ Добавить метку здесь"
+            text = "+ Добавить метку"
             setBackgroundColor(Color.parseColor("#2563EB"))
             setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = 6 }
             setOnClickListener { showAddDialog() }
         }
-        root.addView(addBtn)
 
+        val testVoiceBtn = Button(this).apply {
+            text = "Тест голоса"
+            setBackgroundColor(Color.parseColor("#0F766E"))
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setOnClickListener { speakText("Проверка голоса. Склад Гео готов к работе.") }
+        }
+        btnRow.addView(addBtn)
+        btnRow.addView(testVoiceBtn)
+        root.addView(btnRow)
+
+        // Список всех меток снизу
         val scrollView = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
-            ).apply { topMargin = 16 }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
-        listContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
+        listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         scrollView.addView(listContainer)
         root.addView(scrollView)
 
         setContentView(root)
-        checkPermissionsAndStartGps()
+        checkPermissions()
         refreshUI()
     }
 
-    private fun checkPermissionsAndStartGps() {
-        val fine = ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
-        if (fine != PackageManager.PERMISSION_GRANTED) {
-            ActivityCompat.requestPermissions(
-                this,
-                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
-                1001
-            )
+    private fun checkPermissions() {
+        val perms = mutableListOf(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            perms.add(Manifest.permission.ACTIVITY_RECOGNITION)
+        }
+        val missing = perms.filter {
+            ActivityCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, missing.toTypedArray(), 1001)
         } else {
-            startGps()
+            startSensorsAndGps()
         }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 1001 && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            startGps()
-        }
+        startSensorsAndGps()
     }
 
     @SuppressLint("MissingPermission")
-    private fun startGps() {
+    private fun startSensorsAndGps() {
         try {
-            locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1500L, 1f, this)
-            locationManager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 3000L, 2f, this)
+            locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 500L, 0.5f, this)
             val last = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER)
             if (last != null) onLocationChanged(last)
-        } catch (e: Exception) {
-            statusText.text = "Ошибка GPS: ${e.message}"
-        }
+        } catch (_: Exception) {}
+
+        stepSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_FASTEST) }
+        rotationSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI) }
     }
 
     override fun onLocationChanged(location: Location) {
-        currentLocation = location
-        val acc = location.accuracy.roundToInt()
-        statusText.text = "GPS активен | Точность: ±$acc м | Меток: ${points.size}"
-        checkProximityAndSpeak(location)
-        refreshUI()
+        lastGpsAccuracy = location.accuracy
+        // Фильтр: отбрасываем грубые скачки, если уже есть нормальная точка
+        if (!hasLocation) {
+            fusedLat = location.latitude
+            fusedLon = location.longitude
+            hasLocation = true
+        } else {
+            // Плавное сглаживание: чем выше точность GPS, тем больше ему верим
+            val weight = when {
+                location.accuracy <= 3f -> 0.65
+                location.accuracy <= 6f -> 0.35
+                else -> 0.12
+            }
+            fusedLat += (location.latitude - fusedLat) * weight
+            fusedLon += (location.longitude - fusedLon) * weight
+        }
+        updateStatusAndCheck()
     }
 
-    private fun checkProximityAndSpeak(loc: Location) {
-        if (!ttsReady) return
-        val now = System.currentTimeMillis()
-        for (p in points) {
-            val dist = distanceMeters(loc.latitude, loc.longitude, p.lat, p.lon)
-            if (dist <= speakRadiusMeters && (now - p.lastSpokenMs > speakCooldownMs)) {
-                p.lastSpokenMs = now
-                val phrase = "Рядом: ${p.client}, ${p.itemType}, площадка ${p.yard}"
-                tts.speak(phrase, TextToSpeech.QUEUE_ADD, null, p.id)
+    override fun onSensorChanged(event: SensorEvent) {
+        when (event.sensor.type) {
+            Sensor.TYPE_ROTATION_VECTOR -> {
+                val rotMatrix = FloatArray(9)
+                SensorManager.getRotationMatrixFromVector(rotMatrix, event.values)
+                val orientation = FloatArray(3)
+                SensorManager.getOrientation(rotMatrix, orientation)
+                currentAzimuthRad = orientation[0]
+            }
+            Sensor.TYPE_STEP_DETECTOR -> {
+                totalSteps++
+                if (hasLocation) {
+                    // Дублируем перемещение по шагомеру и направлению компаса
+                    val dNorth = stepLengthMeters * cos(currentAzimuthRad.toDouble())
+                    val dEast = stepLengthMeters * sin(currentAzimuthRad.toDouble())
+                    fusedLat += dNorth / 111320.0
+                    fusedLon += dEast / (111320.0 * cos(Math.toRadians(fusedLat)))
+                    updateStatusAndCheck()
+                }
             }
         }
     }
 
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
+    private fun updateStatusAndCheck() {
+        val deg = ((Math.toDegrees(currentAzimuthRad.toDouble()) + 360) % 360).roundToInt()
+        statusText.text = "GPS ±${lastGpsAccuracy.roundToInt()} м | Шагов: $totalSteps | Азимут: $deg° | Меток: ${points.size}"
+        checkProximityAndSpeak()
+        refreshUI()
+    }
+
+    private fun checkProximityAndSpeak() {
+        if (!hasLocation || !ttsReady) return
+        val now = System.currentTimeMillis()
+        for (p in points) {
+            val dist = distanceMeters(fusedLat, fusedLon, p.lat, p.lon)
+            if (dist <= speakRadiusMeters && (now - p.lastSpokenMs > speakCooldownMs)) {
+                p.lastSpokenMs = now
+                speakText("Найдено. Клиент ${p.client}. Товар: ${p.itemType}. Площадка номер ${p.yard}.")
+            }
+        }
+    }
+
+    private fun speakText(text: String) {
+        if (!ttsReady) return
+        tts.speak(text, TextToSpeech.QUEUE_ADD, null, UUID.randomUUID().toString())
+    }
+
     private fun showAddDialog() {
-        val loc = currentLocation
-        if (loc == null) {
-            Toast.makeText(this, "Сначала дождитесь сигнала GPS (выйдите на открытое место)", Toast.LENGTH_SHORT).show()
+        if (!hasLocation) {
+            Toast.makeText(this, "Дождитесь сигнала GPS на улице", Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -173,21 +281,33 @@ class MainActivity : AppCompatActivity(), LocationListener, TextToSpeech.OnInitL
             setPadding(40, 20, 40, 10)
         }
 
-        val clientInput = EditText(this).apply { hint = "Фамилия клиента (напр. Петренко)" }
+        val clientInput = EditText(this).apply { hint = "Фамилия клиента" }
         val typeInput = EditText(this).apply { hint = "Тип товара (напр. Металлочерепица)" }
-        val yardInput = EditText(this).apply { hint = "Площадка (напр. 1, 2, 3 или 4)" }
+
+        val yardLabel = TextView(this).apply {
+            text = "Выберите площадку (1–4):"
+            setPadding(0, 12, 0, 4)
+        }
+        val yardSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                listOf("Площадка 1", "Площадка 2", "Площадка 3", "Площадка 4")
+            )
+        }
 
         layout.addView(clientInput)
         layout.addView(typeInput)
-        layout.addView(yardInput)
+        layout.addView(yardLabel)
+        layout.addView(yardSpinner)
 
         AlertDialog.Builder(this)
-            .setTitle("Новая метка (точность ±${loc.accuracy.roundToInt()} м)")
+            .setTitle("Новая метка (точность ±${lastGpsAccuracy.roundToInt()} м)")
             .setView(layout)
             .setPositiveButton("Сохранить") { _, _ ->
                 val client = clientInput.text.toString().trim().ifEmpty { "Без фамилии" }
                 val type = typeInput.text.toString().trim().ifEmpty { "Товар" }
-                val yard = yardInput.text.toString().trim().ifEmpty { "?" }
+                val yard = yardSpinner.selectedItemPosition + 1
 
                 points.add(
                     CargoPoint(
@@ -195,92 +315,84 @@ class MainActivity : AppCompatActivity(), LocationListener, TextToSpeech.OnInitL
                         client = client,
                         itemType = type,
                         yard = yard,
-                        lat = loc.latitude,
-                        lon = loc.longitude
+                        lat = fusedLat,
+                        lon = fusedLon
                     )
                 )
                 savePoints()
                 refreshUI()
-                Toast.makeText(this, "Метка сохранена!", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Сохранено на Площадку $yard", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("Отмена", null)
             .show()
     }
 
     private fun refreshUI() {
-        radarView.updateData(currentLocation, points)
-        listContainer.removeAllViews()
-
-        val sorted = if (currentLocation != null) {
-            points.sortedBy { distanceMeters(currentLocation!!.latitude, currentLocation!!.longitude, it.lat, it.lon) }
-        } else {
-            points
+        for (i in 0..3) {
+            val yardNum = i + 1
+            yardMaps[i].updateData(
+                hasLoc = hasLocation,
+                userLat = fusedLat,
+                userLon = fusedLon,
+                pts = points.filter { it.yard == yardNum }
+            )
         }
 
+        listContainer.removeAllViews()
+        val sorted = if (hasLocation) {
+            points.sortedBy { distanceMeters(fusedLat, fusedLon, it.lat, it.lon) }
+        } else points
+
         if (sorted.isEmpty()) {
-            val emptyTv = TextView(this).apply {
-                text = "Пока нет меток. Встаньте у товара и нажмите «+ Добавить метку здесь»."
+            listContainer.addView(TextView(this).apply {
+                text = "Нет меток. Встаньте у товара и нажмите «+ Добавить метку»."
                 gravity = Gravity.CENTER
-                setPadding(24, 48, 24, 24)
-                setTextColor(Color.parseColor("#64748B"))
-            }
-            listContainer.addView(emptyTv)
+                setPadding(16, 24, 16, 16)
+            })
             return
         }
 
         for (p in sorted) {
-            val distText = currentLocation?.let {
-                val d = distanceMeters(it.latitude, it.longitude, p.lat, p.lon)
-                if (d < 1000) "${d.roundToInt()} м" else String.format(Locale.US, "%.2f км", d / 1000.0)
-            } ?: "— м"
+            val distStr = if (hasLocation) {
+                val d = distanceMeters(fusedLat, fusedLon, p.lat, p.lon)
+                if (d < 10) String.format(Locale.US, "%.1f м", d) else "${d.roundToInt()} м"
+            } else "— м"
 
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 setBackgroundColor(Color.WHITE)
-                setPadding(24, 20, 24, 20)
-                elevation = 2f
+                setPadding(20, 14, 20, 14)
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = 12 }
+                ).apply { bottomMargin = 8 }
             }
 
             val info = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
-
-            val title = TextView(this).apply {
-                text = "${p.client} — ${p.itemType}"
-                textSize = 16f
+            info.addView(TextView(this).apply {
+                text = "[Пл.${p.yard}] ${p.client} — ${p.itemType}"
+                textSize = 15f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.parseColor("#0F172A"))
-            }
-            val sub = TextView(this).apply {
-                text = "Площадка: ${p.yard}  •  До него: $distText"
-                textSize = 14f
+            })
+            info.addView(TextView(this).apply {
+                text = "До товара: $distStr"
+                textSize = 13f
                 setTextColor(Color.parseColor("#2563EB"))
-            }
-            info.addView(title)
-            info.addView(sub)
+            })
 
             val delBtn = Button(this).apply {
                 text = "✕"
                 setBackgroundColor(Color.TRANSPARENT)
                 setTextColor(Color.parseColor("#DC2626"))
                 setOnClickListener {
-                    AlertDialog.Builder(this@MainActivity)
-                        .setTitle("Удалить метку?")
-                        .setMessage("${p.client} (${p.itemType})")
-                        .setPositiveButton("Удалить") { _, _ ->
-                            points.removeAll { it.id == p.id }
-                            savePoints()
-                            refreshUI()
-                        }
-                        .setNegativeButton("Нет", null)
-                        .show()
+                    points.removeAll { it.id == p.id }
+                    savePoints()
+                    refreshUI()
                 }
             }
-
             card.addView(info)
             card.addView(delBtn)
             listContainer.addView(card)
@@ -290,36 +402,33 @@ class MainActivity : AppCompatActivity(), LocationListener, TextToSpeech.OnInitL
     private fun savePoints() {
         val arr = JSONArray()
         for (p in points) {
-            val obj = JSONObject()
-            obj.put("id", p.id)
-            obj.put("client", p.client)
-            obj.put("itemType", p.itemType)
-            obj.put("yard", p.yard)
-            obj.put("lat", p.lat)
-            obj.put("lon", p.lon)
-            arr.put(obj)
+            arr.put(JSONObject().apply {
+                put("id", p.id)
+                put("client", p.client)
+                put("itemType", p.itemType)
+                put("yard", p.yard)
+                put("lat", p.lat)
+                put("lon", p.lon)
+            })
         }
-        getSharedPreferences("sklad_geo_prefs", Context.MODE_PRIVATE)
-            .edit().putString("points", arr.toString()).apply()
+        getSharedPreferences("sklad_geo_4", Context.MODE_PRIVATE).edit().putString("points", arr.toString()).apply()
     }
 
     private fun loadPoints() {
-        val raw = getSharedPreferences("sklad_geo_prefs", Context.MODE_PRIVATE).getString("points", null) ?: return
+        val raw = getSharedPreferences("sklad_geo_4", Context.MODE_PRIVATE).getString("points", null) ?: return
         try {
             val arr = JSONArray(raw)
             points.clear()
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
-                points.add(
-                    CargoPoint(
-                        id = o.getString("id"),
-                        client = o.getString("client"),
-                        itemType = o.getString("itemType"),
-                        yard = o.getString("yard"),
-                        lat = o.getDouble("lat"),
-                        lon = o.getDouble("lon")
-                    )
-                )
+                points.add(CargoPoint(
+                    id = o.getString("id"),
+                    client = o.getString("client"),
+                    itemType = o.getString("itemType"),
+                    yard = o.optInt("yard", 1),
+                    lat = o.getDouble("lat"),
+                    lon = o.getDouble("lon")
+                ))
             }
         } catch (_: Exception) {}
     }
@@ -332,12 +441,21 @@ class MainActivity : AppCompatActivity(), LocationListener, TextToSpeech.OnInitL
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
-            val res = tts.setLanguage(Locale("ru", "RU"))
-            ttsReady = res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED
+            val locale = Locale("ru", "RU")
+            tts.language = locale
+            tts.setSpeechRate(0.90f) // Чуть медленнее для максимальной разборчивости на улице
+            tts.setPitch(1.0f)
+            // Выбор лучшего качественного голоса (если установлен пакет Google TTS)
+            val bestVoice = tts.voices?.firstOrNull {
+                it.locale.language == "ru" && !it.isNetworkConnectionRequired && it.quality >= 400
+            } ?: tts.voices?.firstOrNull { it.locale.language == "ru" }
+            if (bestVoice != null) tts.voice = bestVoice
+            ttsReady = true
         }
     }
 
     override fun onDestroy() {
+        sensorManager.unregisterListener(this)
         if (::tts.isInitialized) {
             tts.stop()
             tts.shutdown()
@@ -346,26 +464,34 @@ class MainActivity : AppCompatActivity(), LocationListener, TextToSpeech.OnInitL
     }
 }
 
-class RadarView(context: Context) : View(context) {
-    private var userLoc: Location? = null
+class YardMapView(context: Context, private val yardNumber: Int) : View(context) {
+    private var hasLoc = false
+    private var userLat = 0.0
+    private var userLon = 0.0
     private var points: List<CargoPoint> = emptyList()
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0F172A") }
-    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#334155")
-        style = Paint.Style.STROKE
+    private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#1E293B")
         strokeWidth = 2f
     }
-    private val centerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#22C55E") }
-    private val pointPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#38BDF8") }
-    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
+    private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#F8FAFC")
         textSize = 26f
+        typeface = Typeface.DEFAULT_BOLD
+    }
+    private val pointPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#38BDF8") }
+    private val userPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#22C55E") }
+    private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 22f
     }
 
-    fun updateData(loc: Location?, pts: List<CargoPoint>) {
-        userLoc = loc
-        points = pts
+    fun updateData(hasLoc: Boolean, userLat: Double, userLon: Double, pts: List<CargoPoint>) {
+        this.hasLoc = hasLoc
+        this.userLat = userLat
+        this.userLon = userLon
+        this.points = pts
         invalidate()
     }
 
@@ -373,30 +499,43 @@ class RadarView(context: Context) : View(context) {
         super.onDraw(canvas)
         val w = width.toFloat()
         val h = height.toFloat()
+
+        canvas.drawRoundRect(0f, 0f, w, h, 16f, 16f, bgPaint)
+        // Сетка
+        canvas.drawLine(w / 2f, 0f, w / 2f, h, gridPaint)
+        canvas.drawLine(0f, h / 2f, w, h / 2f, gridPaint)
+
+        canvas.drawText("Площадка $yardNumber (${points.size})", 14f, 30f, titlePaint)
+
+        if (points.isEmpty() && !hasLoc) return
+
+        // Центр карты: либо среднее между метками площадки, либо позиция пользователя
+        val centerLat = if (points.isNotEmpty()) points.map { it.lat }.average() else userLat
+        val centerLon = if (points.isNotEmpty()) points.map { it.lon }.average() else userLon
+        val scaleMeters = 45f // Видимый радиус карты одной площадки (45 м)
         val cx = w / 2f
-        val cy = h / 2f
+        val cy = h / 2f + 12f
         val maxR = min(w, h) / 2f - 28f
 
-        canvas.drawRoundRect(0f, 0f, w, h, 24f, 24f, bgPaint)
-        canvas.drawCircle(cx, cy, maxR, ringPaint)
-        canvas.drawCircle(cx, cy, maxR * 0.5f, ringPaint)
-        canvas.drawCircle(cx, cy, 10f, centerPaint) // Вы в центре
-
-        val loc = userLoc ?: return
-        val maxMeters = 80f // Масштаб радара: 80 метров от центра до края
-
         for (p in points) {
-            val dy = (p.lat - loc.latitude) * 111320.0
-            val dx = (p.lon - loc.longitude) * 111320.0 * cos(Math.toRadians(loc.latitude))
+            val dy = (p.lat - centerLat) * 111320.0
+            val dx = (p.lon - centerLon) * 111320.0 * cos(Math.toRadians(centerLat))
+            val px = (cx + (dx / scaleMeters) * maxR).toFloat().coerceIn(16f, w - 16f)
+            val py = (cy - (dy / scaleMeters) * maxR).toFloat().coerceIn(44f, h - 16f)
 
-            val dist = hypot(dx, dy).toFloat()
-            val scale = if (dist > maxMeters) maxR / dist else maxR / maxMeters
+            canvas.drawCircle(px, py, 8f, pointPaint)
+            canvas.drawText(p.client.take(10), px + 10f, py + 7f, labelPaint)
+        }
 
-            val px = cx + (dx * scale).toFloat()
-            val py = cy - (dy * scale).toFloat()
-
-            canvas.drawCircle(px, py, 9f, pointPaint)
-            canvas.drawText(p.client, px + 12f, py + 8f, textPaint)
+        if (hasLoc) {
+            val dy = (userLat - centerLat) * 111320.0
+            val dx = (userLon - centerLon) * 111320.0 * cos(Math.toRadians(centerLat))
+            val dist = hypot(dx, dy)
+            if (dist <= scaleMeters * 1.4) {
+                val ux = (cx + (dx / scaleMeters) * maxR).toFloat().coerceIn(12f, w - 12f)
+                val uy = (cy - (dy / scaleMeters) * maxR).toFloat().coerceIn(40f, h - 12f)
+                canvas.drawCircle(ux, uy, 8f, userPaint)
+            }
         }
     }
 }
