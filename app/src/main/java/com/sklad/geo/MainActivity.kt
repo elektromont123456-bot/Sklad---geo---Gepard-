@@ -759,32 +759,62 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun recognizeTicketText(bitmap: Bitmap, onText: (String) -> Unit) {
-        Toast.makeText(this, "Загружаются языковые модели для русского и украинского…", Toast.LENGTH_LONG).show()
+        Toast.makeText(this, "Подготавливаю OCR: русский, украинский и английский…", Toast.LENGTH_LONG).show()
         ocrExecutor.execute {
+            var api: TessBaseAPI? = null
             try {
                 val dataDir = File(filesDir, "tesseract").apply { mkdirs() }
                 val tessdata = File(dataDir, "tessdata").apply { mkdirs() }
-                for (lang in listOf("rus", "ukr")) {
+                for (lang in listOf("rus", "ukr", "eng")) {
                     val model = File(tessdata, "$lang.traineddata")
-                    if (!model.exists() || model.length() < 100_000L) {
-                        URL("https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/$lang.traineddata").openStream().use { input ->
-                            FileOutputStream(model).use { output -> input.copyTo(output) }
+                    if (!model.exists() || model.length() < 500_000L) {
+                        val temp = File(tessdata, "$lang.traineddata.part")
+                        val connection = URL("https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/$lang.traineddata")
+                            .openConnection() as java.net.HttpURLConnection
+                        try {
+                            connection.connectTimeout = 20000
+                            connection.readTimeout = 60000
+                            connection.instanceFollowRedirects = true
+                            connection.setRequestProperty("User-Agent", "SkladGepard-Android")
+                            if (connection.responseCode != 200) {
+                                throw IllegalStateException("Не удалось загрузить языковой файл $lang (HTTP ${connection.responseCode})")
+                            }
+                            connection.inputStream.use { input ->
+                                FileOutputStream(temp).use { output -> input.copyTo(output) }
+                            }
+                        } finally {
+                            connection.disconnect()
+                        }
+                        if (temp.length() < 500_000L) {
+                            temp.delete()
+                            throw IllegalStateException("Файл языка $lang загружен не полностью")
+                        }
+                        if (model.exists()) model.delete()
+                        if (!temp.renameTo(model)) {
+                            temp.copyTo(model, overwrite = true)
+                            temp.delete()
                         }
                     }
                 }
-                val api = TessBaseAPI()
-                if (!api.init(dataDir.absolutePath, "rus+ukr")) throw IllegalStateException("Не удалось запустить OCR")
+                api = TessBaseAPI()
+                if (!api.init(dataDir.absolutePath, "rus+ukr+eng")) {
+                    throw IllegalStateException("Tesseract не запустился. Проверьте языковые файлы.")
+                }
                 api.setImage(bitmap)
                 val result = api.getUTF8Text().orEmpty().trim()
-                api.recycle()
                 runOnUiThread {
-                    if (result.isBlank()) Toast.makeText(this, "Текст не распознан. Попробуйте сделать более чёткое фото.", Toast.LENGTH_LONG).show()
-                    else onText(result)
+                    if (result.isBlank()) {
+                        Toast.makeText(this, "Текст не распознан. Выделите область крупнее и сделайте резкое фото без бликов.", Toast.LENGTH_LONG).show()
+                    } else {
+                        onText(result)
+                    }
                 }
             } catch (e: Exception) {
                 runOnUiThread {
-                    Toast.makeText(this, "Ошибка OCR: " + (e.localizedMessage ?: "проверьте интернет для загрузки языковых моделей"), Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "Ошибка OCR: ${e.message ?: e.javaClass.simpleName}", Toast.LENGTH_LONG).show()
                 }
+            } finally {
+                try { api?.recycle() } catch (_: Exception) {}
             }
         }
     }
