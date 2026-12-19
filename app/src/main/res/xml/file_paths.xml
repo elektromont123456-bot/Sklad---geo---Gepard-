@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <files-path name="gepard_photos" path="gepard_photos/" />
     <files-path name="talons" path="talons/" />
 </paths>
