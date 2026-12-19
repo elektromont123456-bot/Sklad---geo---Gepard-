@@ -614,7 +614,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         AlertDialog.Builder(this)
             .setTitle("Склад Гепард — Метка")
-            .setView(layout)
+            .setView(ScrollView(this).apply { addView(layout) })
             .setPositiveButton("Озвучить") { _, _ ->
                 speakText("Склад Гепард. Клиент ${pin.client}. Товар: ${pin.itemType}. Площадка ${pin.yard}, сторона ${pin.side + 1}.")
             }
